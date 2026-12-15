@@ -240,7 +240,7 @@ impl Canvas {
         }
         self.left([153, 0, 70, 42], "开启提示音", 1, SUB);
         self.hit([128, 5, 96, 32], Button::Chime);
-        self.mid([224, 0, 101, 42], "<by 唯满侠-墙纸>", 0, SUB);
+        self.mid([224, 0, 101, 42], "by 唯满侠-墙纸", 0, SUB);
         self.icon(330, false);
         self.icon(373, true);
         self.block([361, 13, 1, 16], LINE, 0);
