@@ -9,8 +9,8 @@ use windows_sys::{
     core::w,
 };
 
-pub const WIDTH: i32 = 520;
-pub const HEIGHT: i32 = 386;
+pub const WIDTH: i32 = 408;
+pub const HEIGHT: i32 = 286;
 const BG: u32 = 0xf3f5fb;
 const WHITE: u32 = 0xffffff;
 const TEXT: u32 = 0x18263e;
@@ -119,82 +119,111 @@ impl Canvas {
         }
     }
 
-    fn poly(&self, points: &[(i32, i32)], fill: u32) {
-        let pts: Vec<_> = points
-            .iter()
-            .map(|&(x, y)| POINT {
-                x: self.px(x),
-                y: self.px(y),
-            })
-            .collect();
-        unsafe {
-            SetDCBrushColor(self.dc, rgb(fill));
-            SetDCPenColor(self.dc, rgb(fill));
-            Polygon(self.dc, pts.as_ptr(), pts.len() as i32);
+    fn icon(&self, x: i32, star: bool) {
+        // Draw the two silhouettes in a 100-unit square, with cubic curves.
+        let mut points = Vec::with_capacity(160);
+        let mut curve = |start: (i32, i32), segments: &[[i32; 6]], color| {
+            points.clear();
+            let mut p = start;
+            for &[a, b, c, d, e, f] in segments {
+                for i in 0..=10 {
+                    let t = i as f32 / 10.;
+                    let u = 1. - t;
+                    let coord = |v: i32, w: i32, j: i32, k: i32, offset: i32| {
+                        let r = u * u * u * v as f32
+                            + 3. * u * u * t * w as f32
+                            + 3. * u * t * t * j as f32
+                            + t * t * t * k as f32;
+                        ((offset as f32 + r * 0.20) * self.dpi as f32 / 96.).round() as i32
+                    };
+                    points.push(POINT {
+                        x: coord(p.0, a, c, e, x),
+                        y: coord(p.1, b, d, f, 11),
+                    });
+                }
+                p = (e, f);
+            }
+            unsafe {
+                let old = SelectObject(self.dc, GetStockObject(NULL_PEN));
+                SetDCBrushColor(self.dc, rgb(color));
+                Polygon(self.dc, points.as_ptr(), points.len() as i32);
+                SelectObject(self.dc, old);
+            }
+        };
+        if star {
+            curve(
+                (44, 8),
+                &[
+                    [47, 1, 53, 1, 56, 8],
+                    [60, 16, 63, 23, 68, 32],
+                    [76, 33, 85, 34, 94, 36],
+                    [101, 37, 102, 42, 97, 47],
+                    [90, 54, 84, 59, 78, 66],
+                    [79, 74, 81, 83, 82, 92],
+                    [83, 98, 78, 100, 72, 97],
+                    [64, 93, 57, 89, 50, 85],
+                    [43, 89, 36, 93, 28, 97],
+                    [22, 100, 17, 98, 18, 92],
+                    [19, 83, 21, 74, 22, 66],
+                    [16, 59, 10, 54, 3, 47],
+                    [-2, 42, -1, 37, 6, 36],
+                    [15, 34, 24, 33, 32, 32],
+                    [37, 23, 40, 16, 44, 8],
+                ],
+                0xf2a51d,
+            );
+        } else {
+            curve(
+                (50, 1),
+                &[
+                    [23, 1, 1, 23, 1, 50],
+                    [1, 72, 15, 90, 35, 97],
+                    [38, 98, 39, 96, 39, 94],
+                    [39, 91, 39, 88, 39, 85],
+                    [25, 88, 22, 78, 22, 78],
+                    [20, 73, 18, 72, 15, 70],
+                    [12, 68, 18, 67, 21, 69],
+                    [25, 71, 26, 78, 32, 78],
+                    [35, 79, 37, 78, 39, 77],
+                    [40, 74, 41, 72, 43, 71],
+                    [27, 69, 18, 64, 18, 46],
+                    [18, 40, 20, 35, 25, 30],
+                    [23, 26, 23, 20, 25, 15],
+                    [30, 14, 37, 19, 41, 21],
+                    [47, 19, 54, 19, 60, 21],
+                    [65, 18, 71, 14, 76, 15],
+                    [78, 20, 78, 26, 76, 30],
+                    [81, 35, 83, 40, 83, 46],
+                    [83, 64, 73, 69, 58, 71],
+                    [61, 73, 62, 77, 62, 82],
+                    [62, 86, 62, 90, 62, 94],
+                    [62, 97, 63, 98, 66, 97],
+                    [85, 90, 99, 72, 99, 50],
+                    [99, 23, 77, 1, 50, 1],
+                ],
+                TEXT,
+            );
         }
     }
     fn header(&mut self, a: &App) {
-        self.block([0, 0, 520, 60], WHITE, 0);
-        self.block([20, 13, 34, 34], BLUE, 10);
-        for (i, h) in [10, 20, 14].into_iter().enumerate() {
-            self.block([28 + i as i32 * 7, 30 - h / 2, 4, h], WHITE, 2)
-        }
-        self.left([65, 9, 170, 42], "老情按键", 3, TEXT);
-        self.block([419, 18, 24, 24], TEXT, 12);
-        self.poly(
-            &[
-                (424, 23),
-                (428, 25),
-                (434, 25),
-                (438, 23),
-                (438, 27),
-                (439, 30),
-                (438, 33),
-                (436, 35),
-                (433, 36),
-                (434, 42),
-                (428, 42),
-                (429, 36),
-                (425, 35),
-                (423, 32),
-                (423, 29),
-                (424, 27),
-            ],
-            WHITE,
-        );
-        self.poly(
-            &[(429, 39), (425, 38), (423, 35), (426, 37), (430, 37)],
-            WHITE,
-        );
-        self.hit([409, 10, 43, 40], Button::Link(false));
-        self.block([455, 20, 1, 20], LINE, 0);
-        self.poly(
-            &[
-                (480, 17),
-                (484, 25),
-                (493, 26),
-                (486, 33),
-                (488, 42),
-                (480, 38),
-                (472, 42),
-                (474, 33),
-                (467, 26),
-                (476, 25),
-            ],
-            0xf4af24,
-        );
-        self.hit([460, 10, 43, 40], Button::Link(true));
+        self.block([0, 0, WIDTH, 42], WHITE, 0);
+        self.left([14, 0, 172, 42], "老情按键", 3, TEXT);
+        self.icon(330, false);
+        self.icon(373, true);
+        self.block([361, 13, 1, 16], LINE, 0);
+        self.hit([319, 2, 41, 38], Button::Link(false));
+        self.hit([363, 2, 41, 38], Button::Link(true));
         for (i, s) in ["方案 1", "方案 2", "方案 3", "方案 4"].iter().enumerate() {
-            let r = [18 + i as i32 * 78, 73, 72, 34];
-            let on = a.s.selected == i;
+            let r = [10 + i as i32 * 61, 50, 58, 28];
+            let on = i == a.s.selected;
             if on {
-                self.block(r, BLUE, 10)
+                self.block(r, BLUE, 8)
             }
-            self.mid(r, s, 2, if on { WHITE } else { SUB });
+            self.mid(r, s, 1, if on { WHITE } else { SUB });
             self.hit(r, Button::Select(i));
         }
         self.mid(
-            [380, 72, 65, 36],
+            [296, 48, 61, 32],
             if !a.enabled {
                 "已停止"
             } else if a.running != 0 {
@@ -208,12 +237,12 @@ impl Canvas {
         let t = a.position();
         let channel = |a: f32, b: f32| (a + (b - a) * t) as u32;
         self.block(
-            [453, 77, 47, 26],
+            [358, 53, 39, 22],
             (channel(181., 68.) << 16) | (channel(191., 98.) << 8) | channel(207., 236.),
-            13,
+            11,
         );
-        self.block([456 + (21. * t).round() as i32, 80, 20, 20], WHITE, 10);
-        self.hit([380, 70, 124, 40], Button::Enable);
+        self.block([361 + (17. * t).round() as i32, 56, 16, 16], WHITE, 8);
+        self.hit([289, 46, 113, 36], Button::Enable);
     }
     fn plain(&mut self, r: Rect, s: &str, b: Button) {
         self.mid(r, s, 1, SUB);
@@ -233,36 +262,31 @@ impl Canvas {
         }
     }
     fn actions(&mut self, a: &App) {
-        self.block([18, 120, 247, 248], WHITE, 16);
-        self.block([32, 134, 105, 34], LIGHT, 9);
-        self.mid([32, 134, 105, 34], "＋ 添加按键", 2, BLUE);
-        self.hit([32, 134, 105, 34], Button::Add);
-        self.block([146, 134, 105, 34], 0xffeff2, 9);
-        self.block([169, 147, 8, 8], RED, 4);
-        self.mid([178, 134, 60, 34], "录制宏", 2, RED);
-        self.hit([146, 134, 105, 34], Button::Record);
+        self.block([10, 86, 189, 190], WHITE, 12);
+        let add = [19, 96, 86, 28];
+        self.block(add, LIGHT, 7);
+        self.mid(add, "＋ 添加按键", 1, BLUE);
+        self.hit(add, Button::Add);
+        let rec = [112, 96, 78, 28];
+        self.block(rec, 0xffeff2, 7);
+        self.block([123, 107, 6, 6], RED, 3);
+        self.mid([131, 96, 53, 28], "录制宏", 1, RED);
+        self.hit(rec, Button::Record);
         let p = a.profile();
         if p.rows.is_empty() {
-            self.panel([115, 227, 54, 36], LIGHT, 0xcad6ff, 8);
-            for j in 0..2 {
-                for k in 0..5 {
-                    self.block([123 + k * 8, 235 + j * 7, 5, 4], 0x879eea, 1)
-                }
-            }
-            self.block([131, 250, 21, 4], 0x879eea, 2);
-            self.mid([32, 271, 219, 26], "暂无按键", 1, MUTED);
+            self.mid([14, 130, 181, 132], "暂无按键", 1, MUTED)
         }
-        let h = if p.rows.len() > PAGE { 32 } else { 36 };
+        let h = if p.rows.len() > PAGE { 23 } else { 28 };
         for (i, r) in p.rows.iter().enumerate().skip(a.page * PAGE).take(PAGE) {
-            let y = 175 + (i % PAGE) as i32 * h;
-            let check = [34, y + h / 2 - 9, 18, 18];
+            let y = 128 + (i % PAGE) as i32 * h;
+            let check = [20, y + h / 2 - 8, 16, 16];
             if r.enabled {
                 self.block(check, BLUE, 5);
                 self.mid(check, "✓", 2, WHITE)
             } else {
                 self.panel(check, WHITE, MUTED, 5)
             }
-            self.hit([26, y, 32, h], Button::Check(i));
+            self.hit([12, y, 31, h], Button::Check(i));
             let (name, b) = match r.action {
                 Action::Tap(k) => (label(k), Button::Check(i)),
                 Action::Macro(_) => (
@@ -273,7 +297,7 @@ impl Canvas {
                     Button::Detail(i),
                 ),
             };
-            let rect = [62, y, 100, h];
+            let rect = [43, y, 84, h];
             self.left(
                 rect,
                 &name,
@@ -288,23 +312,34 @@ impl Canvas {
             );
             self.hit(rect, b);
             if i > 0 {
-                self.plain([164, y, 29, h], "↑", Button::Shift(i, -1))
+                self.plain([128, y, 21, h], "↑", Button::Shift(i, -1))
             }
             if i + 1 < p.rows.len() {
-                self.plain([193, y, 29, h], "↓", Button::Shift(i, 1))
+                self.plain([149, y, 21, h], "↓", Button::Shift(i, 1))
             }
-            self.plain([222, y, 30, h], "×", Button::Remove(i));
+            self.plain([170, y, 23, h], "×", Button::Remove(i));
         }
-        self.pager(82, 336, a.page, p.rows.len())
+        self.pager(45, 244, a.page, p.rows.len())
     }
     fn parameters(&mut self, a: &App) {
         let p = a.profile();
-        self.block([279, 120, 223, 248], WHITE, 16);
-        for (y, t) in [(134, "按键模式"), (210, "执行方式"), (286, "按键间隔")] {
-            self.left([295, y, 190, 23], t, 1, SUB)
+        self.block([207, 86, 191, 190], WHITE, 12);
+        for (i, title) in ["启用", "停止", "间隔"].iter().enumerate() {
+            let y = 96 + i as i32 * 34;
+            self.left([220, y, 44, 28], title, 1, SUB);
+            let r = [264, y, 123, 28];
+            self.block(r, BG, 7);
+            if i < 2 {
+                let name = shortcut(a.s.controls[i]);
+                self.mid(r, &name, if name.len() > 13 { 0 } else { 1 }, BLUE);
+                self.hit(r, Button::Control(i));
+            } else {
+                self.mid(r, &format!("{} ms", p.interval), 1, TEXT);
+                self.hit(r, Button::Interval(None))
+            }
         }
         self.segment(
-            [295, 164, 191, 37],
+            [217, 199, 171, 31],
             [
                 ("开关模式", Button::Hold(false)),
                 ("长按模式", Button::Hold(true)),
@@ -312,24 +347,19 @@ impl Canvas {
             p.hold,
         );
         self.segment(
-            [295, 240, 191, 37],
+            [217, 236, 171, 31],
             [
                 ("顺序执行", Button::Order(false)),
                 ("同时执行", Button::Order(true)),
             ],
             p.simultaneous,
         );
-        let r = [295, 315, 191, 37];
-        self.block(r, BG, 9);
-        self.left([310, 315, 119, 37], &p.interval.to_string(), 2, TEXT);
-        self.mid([440, 315, 42, 37], "ms", 1, SUB);
-        self.hit(r, Button::Interval(None))
     }
     fn overlay(&mut self, a: &App) {
         self.block([0, 0, WIDTH, HEIGHT], WHITE, 0);
         if let Some((target, v)) = &a.edit {
             self.mid(
-                [0, 80, 520, 40],
+                [0, 43, WIDTH, 40],
                 if target.is_none() {
                     "按键间隔 · 1–60000 ms"
                 } else {
@@ -338,16 +368,20 @@ impl Canvas {
                 2,
                 TEXT,
             );
-            self.block([144, 143, 232, 48], LIGHT, 10);
-            self.mid([144, 143, 232, 48], &format!("{}▏", v), 3, BLUE);
-            self.btn([144, 222, 110, 38], "取消", Button::Cancel, false);
-            self.btn([266, 222, 110, 38], "确定", Button::Accept, true);
+            self.block([98, 95, 212, 44], LIGHT, 10);
+            self.mid([98, 95, 212, 44], &format!("{}▏", v), 3, BLUE);
+            self.btn([98, 171, 100, 34], "取消", Button::Cancel, false);
+            self.btn([210, 171, 100, 34], "确定", Button::Accept, true);
         } else if let Some(c) = a.capture
             && c != Capture::Record
         {
             self.mid(
-                [0, 145, 520, 44],
-                if c == Capture::Trigger {
+                [0, 93, WIDTH, 44],
+                if c == Capture::Control(0) {
+                    "按下启用快捷键"
+                } else if c == Capture::Control(1) {
+                    "按下停止快捷键"
+                } else if c == Capture::Trigger {
                     "按下宏绑定键"
                 } else {
                     "按下键盘或鼠标键"
@@ -355,11 +389,11 @@ impl Canvas {
                 3,
                 TEXT,
             );
-            self.mid([0, 196, 520, 30], "15 秒后自动取消", 1, SUB);
+            self.mid([0, 145, WIDTH, 30], "15 秒后自动取消", 1, SUB);
         } else if let Some(d) = &a.draft {
             let live = a.capture == Some(Capture::Record);
             self.left(
-                [21, 11, 180, 43],
+                [13, 6, 158, 32],
                 if live {
                     "●  正在录制"
                 } else {
@@ -373,7 +407,7 @@ impl Canvas {
                 self.mid(PAD, "鼠标左键录制区", 1, BLUE)
             } else {
                 self.btn(
-                    [284, 15, 214, 35],
+                    [189, 7, 206, 30],
                     &format!(
                         "绑定按键    {}",
                         d.binding.map(shortcut).unwrap_or("未绑定".into())
@@ -382,52 +416,52 @@ impl Canvas {
                     true,
                 )
             }
-            self.block([20, 65, 480, 32], BG, 7);
+            self.block([12, 44, 384, 25], BG, 7);
             for (x, t) in [
-                (30, "序号"),
-                (98, "按键"),
-                (236, "操作"),
-                (328, "间隔 (ms)"),
+                (18, "序号"),
+                (69, "按键"),
+                (185, "操作"),
+                (256, "间隔 (ms)"),
             ] {
-                self.left([x, 65, 100, 32], t, 0, SUB)
+                self.left([x, 44, 100, 25], t, 0, SUB)
             }
             for (i, e) in d.events.iter().enumerate().skip(d.page * PAGE).take(PAGE) {
-                let y = 102 + (i % PAGE) as i32 * 39;
-                self.left([30, y, 48, 34], &(i + 1).to_string(), 1, SUB);
+                let y = 70 + (i % PAGE) as i32 * 29;
+                self.left([20, y, 38, 28], &(i + 1).to_string(), 1, SUB);
                 self.left(
-                    [236, y, 70, 34],
+                    [185, y, 56, 28],
                     if e.down { "按下" } else { "松开" },
                     1,
                     if e.down { GREEN } else { SUB },
                 );
                 for (x, w, t, b) in [
-                    (87, 126, label(e.key), Button::Replace(i)),
-                    (317, 108, e.ms.to_string(), Button::Interval(Some(i))),
+                    (59, 111, label(e.key), Button::Replace(i)),
+                    (246, 102, e.ms.to_string(), Button::Interval(Some(i))),
                 ] {
-                    let r = [x, y + 2, w, 30];
+                    let r = [x, y + 2, w, 24];
                     {
                         self.block(r, BG, 7);
                         self.hit(r, b)
                     }
-                    self.left([x + 11, y, w - 16, 34], &t, 1, TEXT)
+                    self.left([x + 11, y, w - 16, 28], &t, 1, TEXT)
                 }
-                self.plain([445, y, 44, 34], "×", Button::DeleteEvent(i));
+                self.plain([354, y, 42, 28], "×", Button::DeleteEvent(i));
             }
             if !live {
-                self.pager(200, 297, d.page, d.events.len())
+                self.pager(145, 214, d.page, d.events.len())
             }
             if d.events.is_empty() {
-                self.mid([0, 172, 520, 34], "按下键盘或鼠标键", 1, SUB)
+                self.mid([0, 126, WIDTH, 34], "按下键盘或鼠标键", 1, SUB)
             }
             if live {
-                self.btn([20, 330, 125, 38], "结束录制", Button::Finish, false)
+                self.btn([12, 245, 103, 30], "结束录制", Button::Finish, false)
             }
-            self.btn([284, 330, 100, 38], "取消", Button::Cancel, false);
-            self.btn([396, 330, 102, 38], "确定", Button::Accept, true);
+            self.btn([215, 245, 85, 30], "取消", Button::Cancel, false);
+            self.btn([310, 245, 85, 30], "确定", Button::Accept, true);
         }
     }
 }
-const PAD: Rect = [313, 14, 185, 36];
+const PAD: Rect = [225, 7, 170, 30];
 pub fn in_pad(x: i32, y: i32) -> bool {
     let [l, t, w, h] = PAD;
     x >= l && x < l + w && y >= t && y < t + h
@@ -469,7 +503,7 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetBkMode(dc, TRANSPARENT as i32);
-        let fonts = [(12, 400), (14, 400), (14, 600), (19, 700)].map(|(size, weight)| {
+        let fonts = [(11, 400), (13, 400), (13, 500), (17, 700)].map(|(size, weight)| {
             CreateFontW(
                 -scale(size, app.dpi * z),
                 0,
@@ -484,7 +518,7 @@ pub fn paint(hwnd: HWND, app: &mut App) {
                 0,
                 ANTIALIASED_QUALITY as u32,
                 0,
-                w!("Microsoft YaHei UI"),
+                w!("Microsoft YaHei"),
             )
         });
         let mut c = Canvas {
@@ -506,7 +540,7 @@ pub fn paint(hwnd: HWND, app: &mut App) {
             c.block([1, 1, WIDTH - 2, 41], 0xffeff1, 0);
             c.left([12, 2, 352, 40], msg, 1, RED);
             c.buttons.retain(|(_, r)| r[1] > 43);
-            c.plain([474, 4, 40, 34], "×", Button::Dismiss);
+            c.plain([366, 4, 40, 34], "×", Button::Dismiss);
         }
         if let Some(i) = app.focus
             && let Some((_, r)) = c.buttons.get(i)

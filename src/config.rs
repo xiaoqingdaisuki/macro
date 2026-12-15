@@ -44,6 +44,34 @@ pub fn load() -> io::Result<Settings> {
             }
         }
     }
+    if !bytes.windows(10).any(|w| w == b"\"controls\"") {
+        for p in &mut s.profiles {
+            if p.rows.is_empty() {
+                p.hold = false;
+                p.simultaneous = true;
+                p.interval = 5
+            }
+        }
+        // Keep existing bindings usable if an older profile already uses F3 or F4.
+        for i in 0..2 {
+            let taken = |h| {
+                s.profiles
+                    .iter()
+                    .flat_map(|p| &p.rows)
+                    .any(|r| r.enabled && r.hotkey() == Some(h))
+            };
+            let mut h = s.controls[i];
+            if taken(h) {
+                for mods in 1..=15 {
+                    h.mods = mods;
+                    if !taken(h) {
+                        break;
+                    }
+                }
+                s.controls[i] = h;
+            }
+        }
+    }
     s.validate().map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(s)
 }

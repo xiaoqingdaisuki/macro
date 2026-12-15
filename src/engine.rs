@@ -18,13 +18,14 @@ use windows_sys::Win32::{
 
 pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
-    Apply(Arc<Settings>, bool),
+    Apply(Arc<Settings>, bool, bool),
     Capture(Capture),
     Finish,
     Quit,
 }
 pub enum Notice {
     Disarmed,
+    Enable(bool),
     Progress(Event),
     Running(u64),
     Idle(Option<&'static str>),
@@ -257,6 +258,7 @@ struct Engine {
     hooks: Hooks,
     settings: Arc<Settings>,
     enabled: bool,
+    listen: bool,
     play: Option<Playback>,
     capture: Option<Capture>,
     recorder: Recorder,
@@ -270,6 +272,7 @@ impl Engine {
             hooks: Hooks::default(),
             settings: Arc::default(),
             enabled: false,
+            listen: false,
             play: None,
             capture: None,
             recorder: Recorder::default(),
@@ -283,10 +286,13 @@ impl Engine {
         }
     }
     fn configure(&mut self) {
-        if !self
-            .hooks
-            .configure(self.window, &self.settings, self.enabled, self.capture)
-        {
+        if !self.hooks.configure(
+            self.window,
+            &self.settings,
+            self.enabled,
+            self.listen,
+            self.capture,
+        ) {
             self.enabled = false;
             self.capture = None;
             self.notify(Notice::Failed);
@@ -318,7 +324,8 @@ impl Engine {
         }
         self.reset();
         match cmd {
-            Command::Apply(s, enabled) => {
+            Command::Apply(s, enabled, listen) => {
+                self.listen = listen;
                 self.settings = s;
                 self.enabled = enabled;
             }
@@ -393,6 +400,14 @@ impl Engine {
                     if mask != run.mask {
                         self.activate(mask, run.target)
                     }
+                }
+            }
+            Signal::Enable(on) => {
+                if self.listen && self.capture.is_none() && self.enabled != on {
+                    self.reset();
+                    self.enabled = on;
+                    self.notify(Notice::Enable(on));
+                    self.configure();
                 }
             }
             Signal::Emergency => {

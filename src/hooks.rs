@@ -8,10 +8,12 @@ use windows_sys::Win32::{
 pub enum Capture {
     Add,
     Trigger,
+    Control(usize),
     Record,
 }
 
 pub enum Signal {
+    Enable(bool),
     Trigger(usize, usize),
     Release(Key, u8),
     Emergency,
@@ -22,6 +24,7 @@ pub enum Signal {
 
 struct Router {
     window: usize,
+    controls: Option<[Hotkey; 2]>,
     bindings: [Option<Hotkey>; MAX_ROWS],
     capture: Option<Capture>,
     physical: [bool; 256],
@@ -33,6 +36,7 @@ impl Default for Router {
     fn default() -> Self {
         Self {
             window: 0,
+            controls: None,
             bindings: [None; MAX_ROWS],
             capture: None,
             physical: [false; 256],
@@ -75,14 +79,16 @@ impl Router {
             }
             self.suppressed[i] = down;
             let signal = match mode {
-                Capture::Record if k == ESC && down => Signal::Cancel,
+                Capture::Record | Capture::Control(_) if k == ESC && down => Signal::Cancel,
 
                 Capture::Record => {
                     self.pending.push_back(Signal::Record(k, down, time));
                     return true;
                 }
                 Capture::Add if down => Signal::Captured(mode, Hotkey { key: k, mods: 0 }),
-                Capture::Trigger if (modifier(k) == 0 && down) || (modifier(k) != 0 && !down) => {
+                Capture::Trigger | Capture::Control(_)
+                    if (modifier(k) == 0 && down) || (modifier(k) != 0 && !down) =>
+                {
                     Signal::Captured(
                         mode,
                         Hotkey {
@@ -95,6 +101,14 @@ impl Router {
             };
             self.capture = None;
             self.pending.push_back(signal);
+            return true;
+        }
+        if down
+            && let Some(keys) = self.controls
+            && let Some(index) = keys.iter().position(|h| h.hits(k, mods))
+        {
+            self.pending.push_back(Signal::Enable(index == 0));
+            self.suppressed[i] = true;
             return true;
         }
         if !down || foreground == self.window || foreground == 0 || mouse(k) && !inside {
@@ -203,6 +217,7 @@ impl Hooks {
         window: usize,
         s: &Settings,
         enabled: bool,
+        listen: bool,
         capture: Option<Capture>,
     ) -> bool {
         let p = &s.profiles[s.selected];
@@ -213,8 +228,11 @@ impl Hooks {
                 None
             }
         });
-        let keys = capture.is_some() || bindings.iter().any(Option::is_some);
-        let pointer_needed = capture.is_some() || bindings.iter().flatten().any(|h| mouse(h.key));
+        let controls = (listen && capture.is_none()).then_some(s.controls);
+        let keys = listen || capture.is_some();
+        let pointer_needed = capture.is_some()
+            || controls.is_some_and(|keys| keys.iter().any(|h| mouse(h.key)))
+            || bindings.iter().flatten().any(|h| mouse(h.key));
         if !keys || !pointer_needed {
             ROUTER.with_borrow_mut(|r| {
                 if !keys {
@@ -230,6 +248,7 @@ impl Hooks {
         }
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
+            r.controls = controls;
             r.bindings = bindings;
             r.capture = capture;
         });
@@ -352,6 +371,28 @@ mod recording_tests {
         assert!(matches!(
             r.pending.pop_back(),
             Some(Signal::Record(F12, false, 100))
+        ));
+    }
+    #[test]
+    fn controls_are_global_but_not_recorded_as_commands() {
+        let mut r = Router {
+            window: 1,
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        for (k, on) in [(114, true), (115, false)] {
+            assert!(r.route(k, true, 0, 1, true));
+            assert!(r.route(k, true, 1, 1, true));
+            assert!(r.route(k, false, 2, 1, true));
+            assert!(matches!(r.pending.pop_front(),Some(Signal::Enable(v)) if v==on));
+            assert!(matches!(r.pending.pop_front(), Some(Signal::Release(_, 0))));
+            assert!(r.pending.is_empty());
+        }
+        r.capture = Some(Capture::Record);
+        assert!(r.route(114, true, 3, 1, true));
+        assert!(matches!(
+            r.pending.pop_front(),
+            Some(Signal::Record(114, true, 3))
         ));
     }
     #[test]

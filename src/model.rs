@@ -75,16 +75,22 @@ impl Row {
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Settings {
+    #[serde(default = "default_controls")]
+    pub controls: [Hotkey; 2],
     pub profiles: [Profile; 4],
     #[serde(default)]
     pub selected: usize,
 }
+fn default_controls() -> [Hotkey; 2] {
+    [114, 115].map(|key| Hotkey { key, mods: 0 })
+}
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            controls: default_controls(),
             profiles: std::array::from_fn(|_| Profile {
                 hold: false,
-                simultaneous: false,
+                simultaneous: true,
                 interval: 5,
                 rows: vec![],
             }),
@@ -96,6 +102,19 @@ impl Settings {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.selected >= 4 {
             return Err("方案无效");
+        }
+        if self.controls[0] == self.controls[1] {
+            return Err("启用和停止不能使用相同快捷键");
+        }
+        for h in self.controls {
+            if !valid(h.key)
+                || matches!(h.key, 1 | 2 | ESC)
+                || modifier(h.key) != 0
+                || h.mods > 15
+                || h.key == F12 && h.mods & 5 == 5
+            {
+                return Err("请使用其他按键或组合键");
+            }
         }
         for p in &self.profiles {
             if !(1..=MAX_MS).contains(&p.interval) || p.rows.len() > MAX_ROWS {
@@ -112,6 +131,9 @@ impl Settings {
                         return Err("绑定键不可用");
                     }
                     if r.enabled {
+                        if self.controls.contains(&h) {
+                            return Err("与启用或停止快捷键冲突");
+                        }
                         if used.contains(&h) {
                             return Err("按键重复，请重新绑定");
                         }
@@ -279,6 +301,26 @@ mod tests {
         assert!(s.validate().is_err());
     }
     #[test]
+    fn default_profile_and_control_conflicts() {
+        let mut s = Settings::default();
+        assert!(
+            s.profiles
+                .iter()
+                .all(|p| !p.hold && p.simultaneous && p.interval == 5)
+        );
+        assert_eq!(s.controls.map(|h| h.key), [114, 115]);
+        s.profiles[3].rows.push(Row {
+            enabled: true,
+            action: Action::Tap(114),
+            binding: None,
+        });
+        assert!(s.validate().is_err());
+        s.controls[0].mods = 1;
+        assert!(s.validate().is_ok());
+        s.controls[1] = s.controls[0];
+        assert!(s.validate().is_err());
+    }
+    #[test]
     fn simultaneous_and_order() {
         let mut p = Settings::default().profiles[0].clone();
         p.rows = [65, 66, 67]
@@ -288,6 +330,7 @@ mod tests {
                 action: Action::Tap(k),
             })
             .to_vec();
+        p.simultaneous = false;
         assert_eq!(compile(&p).len(), 2);
         p.simultaneous = true;
         assert_eq!(

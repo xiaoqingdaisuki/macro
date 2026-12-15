@@ -34,7 +34,7 @@ fn dimensions(dpi: i32) -> (i32, i32) {
         bottom: scale(HEIGHT, dpi),
     };
     unsafe {
-        AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+        AdjustWindowRectExForDpi(&mut r, STYLE, 0, WS_EX_DLGMODALFRAME, dpi as u32);
     }
     (r.right - r.left, r.bottom - r.top)
 }
@@ -202,13 +202,13 @@ fn main() {
             hInstance: instance,
             lpszClassName: class,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+
             ..Default::default()
         };
         RegisterClassW(&wc);
         let (width, height) = dimensions(GetDpiForSystem() as i32);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_DLGMODALFRAME,
             class,
             w!("老情按键"),
             STYLE,

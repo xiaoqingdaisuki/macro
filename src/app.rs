@@ -10,6 +10,7 @@ pub const PAGE: usize = 5;
 pub enum Button {
     Select(usize),
     Enable,
+    Control(usize),
     Stop,
     Add,
     Record,
@@ -127,6 +128,7 @@ impl App {
         self.worker.send(Command::Apply(
             self.s.clone(),
             self.enabled && self.draft.is_none() && self.edit.is_none(),
+            self.draft.is_none() && self.edit.is_none(),
         ));
         if !self.writable {
             self.warning = Some("配置读取失败，修改仅本次有效")
@@ -211,6 +213,11 @@ impl App {
                         self.warning = Some("监听失败，已停止")
                     }
                 }
+                Notice::Enable(on) => {
+                    self.animation = Some((Instant::now(), self.position()));
+                    self.enabled = on;
+                    self.running = 0;
+                }
                 Notice::Running(mask) => self.running = mask,
                 Notice::Idle(msg) => {
                     self.running = 0;
@@ -241,7 +248,16 @@ impl App {
                 }
                 Notice::Captured(c, h) if self.capture == Some(c) => {
                     self.capture = None;
-                    if let Some(d) = &mut self.draft {
+                    if let Capture::Control(i) = c {
+                        let mut next = (*self.s).clone();
+                        next.controls[i] = h;
+                        if let Err(msg) = next.validate() {
+                            self.warning = Some(msg)
+                        } else {
+                            self.s = Arc::new(next);
+                            self.persist()
+                        }
+                    } else if let Some(d) = &mut self.draft {
                         if c == Capture::Trigger {
                             d.binding = Some(h);
                             if self.pending.take() == Some(Button::Accept) {
@@ -290,6 +306,7 @@ impl App {
                 Arc::make_mut(&mut self.s).selected = i;
                 self.persist();
             }
+            Control(i) => self.capture(Capture::Control(i)),
             Enable => {
                 self.animation = Some((Instant::now(), self.position()));
                 self.enabled = !self.enabled;
