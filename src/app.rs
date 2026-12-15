@@ -25,6 +25,7 @@ pub enum Button {
     Cancel,
     Accept,
     Dismiss,
+    CloseCapture,
     Bind,
     Replace(usize),
     Finish,
@@ -84,6 +85,7 @@ pub struct App {
     pub capture: Option<Capture>,
     pub edit: Option<(Option<usize>, String)>,
     pub draft: Option<Draft>,
+    pub select_number: bool,
     pub warning: Option<&'static str>,
     pub buttons: Vec<(Button, Rect)>,
     pub focus: Option<usize>,
@@ -107,6 +109,7 @@ impl App {
             capture: None,
             edit: None,
             draft: None,
+            select_number: false,
             warning: None,
             buttons: vec![],
             focus: None,
@@ -118,6 +121,9 @@ impl App {
             pending: None,
         };
         a.sync();
+        if !writable {
+            a.warning = Some("配置读取失败，修改仅本次有效")
+        }
         a
     }
     pub fn profile(&self) -> &Profile {
@@ -130,9 +136,6 @@ impl App {
             self.enabled && self.draft.is_none() && self.edit.is_none(),
             self.draft.is_none() && self.edit.is_none(),
         ));
-        if !self.writable {
-            self.warning = Some("配置读取失败，修改仅本次有效")
-        }
     }
     fn change(&mut self, f: impl FnOnce(&mut Profile)) -> bool {
         let mut next = (*self.s).clone();
@@ -285,6 +288,9 @@ impl App {
     pub fn click(&mut self, b: Button) {
         use Button::*;
         self.focus = None;
+        if self.warning.is_some() && !matches!(b, Dismiss | Stop) {
+            return;
+        }
         self.warning = None;
         if self.capture == Some(Capture::Record)
             && matches!(b, Replace(_) | Interval(_) | DeleteEvent(_) | Bind)
@@ -293,7 +299,7 @@ impl App {
             self.worker.send(Command::Finish);
             return;
         }
-        if self.capture.is_some() && !matches!(b, Stop | Finish | Accept | Cancel) {
+        if self.capture.is_some() && !matches!(b, Stop | Finish | Accept | Cancel | CloseCapture) {
             return;
         }
         match b {
@@ -311,6 +317,12 @@ impl App {
                 self.animation = Some((Instant::now(), self.position()));
                 self.enabled = !self.enabled;
                 self.sync()
+            }
+            CloseCapture => {
+                self.capture = None;
+                self.pending = None;
+                self.replacing = None;
+                self.sync();
             }
             Stop | Cancel => {
                 if b == Stop {
@@ -360,8 +372,13 @@ impl App {
                             self.change(|p| p.interval = ms);
                         }
                     } else {
-                        self.warning = Some("间隔超出范围");
-                        self.sync()
+                        self.edit = Some((target, v));
+                        self.select_number = true;
+                        self.warning = Some(if target.is_some() {
+                            "请输入 0 至 60000 之间的整数"
+                        } else {
+                            "请输入 1 至 60000 之间的整数"
+                        });
                     }
                 } else if self.capture == Some(Capture::Record) {
                     self.pending = Some(Accept);
@@ -377,7 +394,12 @@ impl App {
                 self.change(|p| p.simultaneous = v);
             }
             Interval(i) => {
-                self.edit = Some((i, String::new()));
+                let ms = i.map_or_else(
+                    || self.profile().interval,
+                    |j| self.draft.as_ref().unwrap().events[j].ms,
+                );
+                self.edit = Some((i, ms.to_string()));
+                self.select_number = true;
                 self.sync()
             }
             Check(i) => {
@@ -416,11 +438,40 @@ impl App {
         }
     }
     pub fn key(&mut self, k: usize, shift: bool) {
+        if self.warning.is_some() {
+            if matches!(k, 13 | 27 | 32) {
+                self.click(Button::Dismiss)
+            }
+            return;
+        }
         if self.capture.is_some() {
             return;
         }
+        if self.edit.is_some() && k == 9 {
+            self.focus = Some(match (self.focus, shift) {
+                (None, false) => 1,
+                (None, true) => 2,
+                (Some(i), true) => (i + 2) % 3,
+                (Some(i), false) => (i + 1) % 3,
+            });
+            return;
+        }
+        if self.edit.is_some()
+            && matches!(k, 13 | 32)
+            && let Some(i) = self.focus
+            && let Some(&(b, _)) = self.buttons.get(i)
+        {
+            self.click(b);
+            return;
+        }
         if let Some((_, s)) = &mut self.edit {
+            self.focus = None;
+            if self.select_number && matches!(k,8|46|48..=57|96..=105) {
+                s.clear();
+                self.select_number = false
+            }
             match k {
+                46 => s.clear(),
                 8 => {
                     s.pop();
                 }

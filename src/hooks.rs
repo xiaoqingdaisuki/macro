@@ -140,17 +140,16 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
     let fg = unsafe { GetForegroundWindow() } as usize;
     let inside =
         pt.is_none_or(|pt| unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) } as usize == fg);
-    // Leave the recorder toolbar and editor clickable. Left clicks are recorded in the pad.
-    if k == 1
-        && down
-        && inside
-        && ROUTER.with_borrow(|r| r.capture == Some(Capture::Record) && r.window == fg)
-    {
+    // Only the designated capture area consumes left clicks. Modal controls stay clickable.
+    if k == 1 && down && inside && ROUTER.with_borrow(|r| r.capture.is_some() && r.window == fg) {
         let mut point = pt.unwrap();
         unsafe {
             windows_sys::Win32::Graphics::Gdi::ScreenToClient(fg as HWND, &mut point);
             let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(fg as HWND).max(1) as i32;
-            if !crate::view::in_pad(point.x * 96 / dpi, point.y * 96 / dpi) {
+            if !ROUTER.with_borrow(|r| {
+                r.capture
+                    .is_some_and(|c| crate::view::in_pad(c, point.x * 96 / dpi, point.y * 96 / dpi))
+            }) {
                 return false;
             }
         }

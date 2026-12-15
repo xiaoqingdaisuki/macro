@@ -93,6 +93,7 @@ fn hit(x: i32, y: i32) -> Option<Button> {
                     && y < scale(t + h, a.dpi)
             })
             .map(|(b, _)| *b)
+            .or_else(|| view::backdrop(a, x, y))
     })
 }
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {

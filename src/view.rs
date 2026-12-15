@@ -21,6 +21,29 @@ const LIGHT: u32 = 0xeaf1ff;
 const GREEN: u32 = 0x0d866a;
 const RED: u32 = 0xc43646;
 const MUTED: u32 = 0x8194b3;
+const NOTICE: Rect = [45, 66, 318, 154];
+const NUMBER: Rect = [52, 49, 304, 188];
+const CAPTURE: Rect = [48, 50, 312, 186];
+const RECORDER: Rect = [10, 10, 388, 266];
+
+// Never discard a macro draft by clicking outside it.
+pub fn backdrop(a: &App, x: i32, y: i32) -> Option<Button> {
+    let (r, action) = if a.warning.is_some() {
+        (NOTICE, Button::Dismiss)
+    } else if a.edit.is_some() {
+        (NUMBER, Button::Cancel)
+    } else if a.capture.is_some_and(|c| c != Capture::Record) {
+        (CAPTURE, Button::CloseCapture)
+    } else {
+        return None;
+    };
+    let [l, t, w, h] = r;
+    (x < scale(l, a.dpi)
+        || x >= scale(l + w, a.dpi)
+        || y < scale(t, a.dpi)
+        || y >= scale(t + h, a.dpi))
+    .then_some(action)
+}
 
 fn rgb(c: u32) -> u32 {
     c.swap_bytes() >> 8
@@ -263,14 +286,14 @@ impl Canvas {
     }
     fn actions(&mut self, a: &App) {
         self.block([10, 86, 189, 190], WHITE, 12);
-        let add = [19, 96, 86, 28];
+        let add = [18, 96, 79, 28];
         self.block(add, LIGHT, 7);
-        self.mid(add, "＋ 添加按键", 1, BLUE);
+        self.mid(add, "＋添加按键", 1, BLUE);
         self.hit(add, Button::Add);
-        let rec = [112, 96, 78, 28];
+        let rec = [102, 96, 89, 28];
         self.block(rec, 0xffeff2, 7);
-        self.block([123, 107, 6, 6], RED, 3);
-        self.mid([131, 96, 53, 28], "录制宏", 1, RED);
+        self.block([110, 107, 6, 6], RED, 3);
+        self.mid([118, 96, 70, 28], "录制宏命令", 1, RED);
         self.hit(rec, Button::Record);
         let p = a.profile();
         if p.rows.is_empty() {
@@ -355,116 +378,182 @@ impl Canvas {
             p.simultaneous,
         );
     }
-    fn overlay(&mut self, a: &App) {
-        self.block([0, 0, WIDTH, HEIGHT], WHITE, 0);
-        if let Some((target, v)) = &a.edit {
-            self.mid(
-                [0, 43, WIDTH, 40],
-                if target.is_none() {
-                    "按键间隔 · 1–60000 ms"
-                } else {
-                    "事件间隔 · 0–60000 ms"
-                },
-                2,
-                TEXT,
-            );
-            self.block([98, 95, 212, 44], LIGHT, 10);
-            self.mid([98, 95, 212, 44], &format!("{}▏", v), 3, BLUE);
-            self.btn([98, 171, 100, 34], "取消", Button::Cancel, false);
-            self.btn([210, 171, 100, 34], "确定", Button::Accept, true);
-        } else if let Some(c) = a.capture
-            && c != Capture::Record
-        {
-            self.mid(
-                [0, 93, WIDTH, 44],
-                if c == Capture::Control(0) {
-                    "按下启用快捷键"
-                } else if c == Capture::Control(1) {
-                    "按下停止快捷键"
-                } else if c == Capture::Trigger {
-                    "按下宏绑定键"
-                } else {
-                    "按下键盘或鼠标键"
-                },
-                3,
-                TEXT,
-            );
-            self.mid([0, 145, WIDTH, 30], "15 秒后自动取消", 1, SUB);
-        } else if let Some(d) = &a.draft {
-            let live = a.capture == Some(Capture::Record);
-            self.left(
-                [13, 6, 158, 32],
-                if live {
-                    "●  正在录制"
-                } else {
-                    "编辑宏"
-                },
-                3,
-                if live { RED } else { TEXT },
-            );
-            if live {
-                self.block(PAD, LIGHT, 9);
-                self.mid(PAD, "鼠标左键录制区", 1, BLUE)
-            } else {
-                self.btn(
-                    [189, 7, 206, 30],
-                    &format!(
-                        "绑定按键    {}",
-                        d.binding.map(shortcut).unwrap_or("未绑定".into())
-                    ),
-                    Button::Bind,
-                    true,
-                )
-            }
-            self.block([12, 44, 384, 25], BG, 7);
-            for (x, t) in [
-                (18, "序号"),
-                (69, "按键"),
-                (185, "操作"),
-                (256, "间隔 (ms)"),
-            ] {
-                self.left([x, 44, 100, 25], t, 0, SUB)
-            }
-            for (i, e) in d.events.iter().enumerate().skip(d.page * PAGE).take(PAGE) {
-                let y = 70 + (i % PAGE) as i32 * 29;
-                self.left([20, y, 38, 28], &(i + 1).to_string(), 1, SUB);
-                self.left(
-                    [185, y, 56, 28],
-                    if e.down { "按下" } else { "松开" },
-                    1,
-                    if e.down { GREEN } else { SUB },
-                );
-                for (x, w, t, b) in [
-                    (59, 111, label(e.key), Button::Replace(i)),
-                    (246, 102, e.ms.to_string(), Button::Interval(Some(i))),
-                ] {
-                    let r = [x, y + 2, w, 24];
-                    {
-                        self.block(r, BG, 7);
-                        self.hit(r, b)
-                    }
-                    self.left([x + 11, y, w - 16, 28], &t, 1, TEXT)
-                }
-                self.plain([354, y, 42, 28], "×", Button::DeleteEvent(i));
-            }
-            if !live {
-                self.pager(145, 214, d.page, d.events.len())
-            }
-            if d.events.is_empty() {
-                self.mid([0, 126, WIDTH, 34], "按下键盘或鼠标键", 1, SUB)
-            }
-            if live {
-                self.btn([12, 245, 103, 30], "结束录制", Button::Finish, false)
-            }
-            self.btn([215, 245, 85, 30], "取消", Button::Cancel, false);
-            self.btn([310, 245, 85, 30], "确定", Button::Accept, true);
+    fn dialog(&mut self, r: Rect, close: Option<Button>) {
+        self.buttons.clear();
+        self.block(r, WHITE, 15);
+        if let Some(b) = close {
+            let [x, y, w, _] = r;
+            let cross = [x + w - 39, y + 8, 30, 30];
+            self.mid(cross, "×", 3, MUTED);
+            self.hit(cross, b);
         }
     }
+    fn notice(&mut self, msg: &str, editing: bool) {
+        self.dialog(NOTICE, Some(Button::Dismiss));
+        self.block([64, 84, 29, 29], 0xfff1d6, 15);
+        self.mid([64, 84, 29, 29], "!", 3, 0xb76b04);
+        self.left(
+            [103, 82, 210, 33],
+            if editing {
+                "请检查间隔"
+            } else {
+                "操作提示"
+            },
+            3,
+            TEXT,
+        );
+        self.left([65, 122, 280, 27], msg, 1, SUB);
+        self.btn(
+            [258, 168, 85, 33],
+            if editing { "返回修改" } else { "知道了" },
+            Button::Dismiss,
+            true,
+        );
+    }
+    fn number(&mut self, event: bool, value: &str, selected: bool) {
+        self.dialog(NUMBER, Some(Button::Cancel));
+        self.left(
+            [72, 62, 215, 29],
+            if event {
+                "事件间隔"
+            } else {
+                "按键间隔"
+            },
+            3,
+            TEXT,
+        );
+        self.panel([72, 102, 264, 40], WHITE, BLUE, 8);
+        let w = 10 * value.len() as i32;
+        if selected && !value.is_empty() {
+            self.block([82, 110, w + 3, 24], 0xdbe6ff, 3)
+        } else {
+            self.block([85 + w, 114, 1, 17], BLUE, 0)
+        }
+        self.left([84, 102, 175, 40], value, 3, TEXT);
+        self.mid([287, 102, 48, 40], "ms", 1, SUB);
+        self.left(
+            [73, 144, 252, 24],
+            if event {
+                "范围  0 – 60000 ms"
+            } else {
+                "范围  1 – 60000 ms"
+            },
+            0,
+            SUB,
+        );
+        self.btn([169, 185, 78, 33], "取消", Button::Cancel, false);
+        self.btn([257, 185, 79, 33], "确定", Button::Accept, true);
+    }
+    fn capture_dialog(&mut self, c: Capture) {
+        self.dialog(CAPTURE, Some(Button::CloseCapture));
+        let title = match c {
+            Capture::Control(0) => "设置启用快捷键",
+            Capture::Control(_) => "设置停止快捷键",
+            Capture::Trigger => "绑定宏按键",
+            _ => "设置按键",
+        };
+        self.left([68, 63, 226, 29], title, 3, TEXT);
+        self.block(KEY_PAD, LIGHT, 9);
+        self.mid(
+            KEY_PAD,
+            if matches!(c, Capture::Control(_)) {
+                "请按下快捷键"
+            } else {
+                "按下键盘按键或在此点击鼠标"
+            },
+            2,
+            BLUE,
+        );
+        self.left([69, 180, 176, 34], "15 秒后自动取消", 0, SUB);
+        self.btn([260, 181, 80, 33], "取消", Button::CloseCapture, false);
+    }
+    fn recorder(&mut self, d: &Draft, live: bool) {
+        self.dialog(RECORDER, None);
+        if live {
+            self.block([25, 32, 8, 8], RED, 4)
+        }
+        self.left(
+            [if live { 41 } else { 25 }, 20, 156, 32],
+            if live {
+                "录制宏命令"
+            } else {
+                "编辑宏命令"
+            },
+            3,
+            TEXT,
+        );
+        if live {
+            self.block(PAD, LIGHT, 7);
+            self.mid(PAD, "鼠标左键录制区", 1, BLUE);
+        } else {
+            self.block([194, 21, 188, 30], LIGHT, 7);
+            self.mid(
+                [198, 21, 180, 30],
+                &format!(
+                    "绑定按键    {}",
+                    d.binding.map(shortcut).unwrap_or("未绑定".into())
+                ),
+                1,
+                BLUE,
+            );
+            self.hit([194, 21, 188, 30], Button::Bind);
+        }
+        self.block([24, 61, 360, 23], BG, 6);
+        for (x, t) in [
+            (30, "序号"),
+            (82, "按键"),
+            (183, "操作"),
+            (259, "间隔 (ms)"),
+        ] {
+            self.left([x, 61, 90, 23], t, 0, SUB);
+        }
+        for (i, e) in d.events.iter().enumerate().skip(d.page * PAGE).take(PAGE) {
+            let y = 86 + (i % PAGE) as i32 * 25;
+            self.left([30, y, 40, 24], &(i + 1).to_string(), 0, SUB);
+            self.left(
+                [183, y, 55, 24],
+                if e.down { "按下" } else { "松开" },
+                1,
+                if e.down { GREEN } else { SUB },
+            );
+            for (x, w, t, b) in [
+                (72, 99, label(e.key), Button::Replace(i)),
+                (249, 88, e.ms.to_string(), Button::Interval(Some(i))),
+            ] {
+                let r = [x, y + 1, w, 22];
+                self.block(r, BG, 6);
+                self.hit(r, b);
+                self.left([x + 10, y, w - 12, 24], &t, 1, TEXT)
+            }
+            self.plain([349, y, 35, 24], "×", Button::DeleteEvent(i));
+        }
+        if d.events.is_empty() {
+            self.mid([0, 126, WIDTH, 34], "按下键盘或鼠标键", 1, SUB)
+        }
+        if live {
+            self.btn([24, 233, 100, 31], "结束录制", Button::Finish, false)
+        } else {
+            self.pager(23, 234, d.page, d.events.len())
+        }
+        self.btn([217, 233, 78, 31], "取消", Button::Cancel, false);
+        self.btn([305, 233, 78, 31], "确定", Button::Accept, true);
+    }
 }
-const PAD: Rect = [225, 7, 170, 30];
-pub fn in_pad(x: i32, y: i32) -> bool {
-    let [l, t, w, h] = PAD;
+const PAD: Rect = [221, 21, 161, 30];
+const KEY_PAD: Rect = [68, 103, 272, 59];
+pub fn in_pad(c: Capture, x: i32, y: i32) -> bool {
+    let [l, t, w, h] = if c == Capture::Record { PAD } else { KEY_PAD };
     x >= l && x < l + w && y >= t && y < t + h
+}
+
+// Blend a translucent slate scrim into the existing 32-bit DIB between layers.
+unsafe fn dim(bits: *mut std::ffi::c_void, len: usize) {
+    unsafe {
+        GdiFlush();
+        for p in std::slice::from_raw_parts_mut(bits.cast::<u32>(), len) {
+            *p = ((*p & 0xfefefe) >> 1) + ((*p & 0xf8f8f8) >> 3) + 0x091027;
+        }
+    }
 }
 pub fn paint(hwnd: HWND, app: &mut App) {
     unsafe {
@@ -529,18 +618,25 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         };
         c.buttons.clear();
         c.block([0, 0, WIDTH, HEIGHT], BG, 0);
-        if app.capture.is_some() || app.edit.is_some() || app.draft.is_some() {
-            c.overlay(app)
-        } else {
-            c.header(app);
-            c.actions(app);
-            c.parameters(app);
+        c.header(app);
+        c.actions(app);
+        c.parameters(app);
+        let len = (width * z * height * z) as usize;
+        if let Some(d) = &app.draft {
+            dim(bits, len);
+            c.recorder(d, app.capture == Some(Capture::Record));
         }
         if let Some(msg) = app.warning {
-            c.block([1, 1, WIDTH - 2, 41], 0xffeff1, 0);
-            c.left([12, 2, 352, 40], msg, 1, RED);
-            c.buttons.retain(|(_, r)| r[1] > 43);
-            c.plain([366, 4, 40, 34], "×", Button::Dismiss);
+            dim(bits, len);
+            c.notice(msg, app.edit.is_some());
+        } else if let Some((target, value)) = &app.edit {
+            dim(bits, len);
+            c.number(target.is_some(), value, app.select_number);
+        } else if let Some(mode) = app.capture
+            && mode != Capture::Record
+        {
+            dim(bits, len);
+            c.capture_dialog(mode);
         }
         if let Some(i) = app.focus
             && let Some((_, r)) = c.buttons.get(i)
