@@ -231,6 +231,16 @@ impl Canvas {
     fn header(&mut self, a: &App) {
         self.block([0, 0, WIDTH, 42], WHITE, 0);
         self.left([14, 0, 172, 42], "老情按键", 3, TEXT);
+        let check = [159, 14, 14, 14];
+        if a.s.chime {
+            self.block(check, BLUE, 4);
+            self.mid(check, "✓", 0, WHITE);
+        } else {
+            self.panel(check, WHITE, MUTED, 4)
+        }
+        self.left([178, 0, 43, 42], "提示音", 1, SUB);
+        self.hit([153, 5, 69, 32], Button::Chime);
+        self.mid([224, 0, 101, 42], "<by 唯满侠-墙纸>", 0, SUB);
         self.icon(330, false);
         self.icon(373, true);
         self.block([361, 13, 1, 16], LINE, 0);
@@ -533,7 +543,22 @@ impl Canvas {
         if live {
             self.btn([24, 233, 100, 31], "结束录制", Button::Finish, false)
         } else {
-            self.pager(23, 234, d.page, d.events.len())
+            self.btn([24, 233, 92, 31], "开始录制", Button::Resume, false);
+            let pages = d.events.len().div_ceil(PAGE);
+            if pages > 1 {
+                if d.page > 0 {
+                    self.plain([118, 233, 23, 31], "‹", Button::Page(d.page - 1))
+                }
+                self.mid(
+                    [140, 233, 48, 31],
+                    &format!("{}/{}", d.page + 1, pages),
+                    0,
+                    SUB,
+                );
+                if d.page + 1 < pages {
+                    self.plain([188, 233, 24, 31], "›", Button::Page(d.page + 1))
+                }
+            }
         }
         self.btn([217, 233, 78, 31], "取消", Button::Cancel, false);
         self.btn([305, 233, 78, 31], "确定", Button::Accept, true);

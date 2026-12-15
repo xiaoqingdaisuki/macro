@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
     Apply(Arc<Settings>, bool, bool),
-    Capture(Capture),
+    Capture(Capture, Recorder),
     Finish,
     Quit,
 }
@@ -329,10 +329,15 @@ impl Engine {
                 self.settings = s;
                 self.enabled = enabled;
             }
-            Command::Capture(mode) => {
+            Command::Capture(mode, recorder) => {
+                self.recorder = recorder;
                 self.capture = Some(mode);
                 self.expires = Instant::now()
-                    + Duration::from_secs(if mode == Capture::Record { 60 } else { 15 });
+                    + Duration::from_millis(if mode == Capture::Record {
+                        self.recorder.remaining() as u64
+                    } else {
+                        15000
+                    });
             }
             Command::Quit | Command::Finish => return,
         }

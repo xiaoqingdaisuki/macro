@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 mod app;
+mod chime;
 mod config;
 mod engine;
 mod hooks;
@@ -39,12 +40,17 @@ fn dimensions(dpi: i32) -> (i32, i32) {
     (r.right - r.left, r.bottom - r.top)
 }
 fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
-    APP.with_borrow_mut(|a| {
-        if let Some(app) = a {
-            f(app);
-            app.buttons.clear()
-        }
+    let sound = APP.with_borrow_mut(|a| {
+        let app = a.as_mut()?;
+        let previous = app.enabled;
+        f(app);
+        app.buttons.clear();
+        (app.s.chime && previous != app.enabled).then_some(app.enabled)
     });
+    if let Some(on) = sound {
+        chime::play(on);
+    }
+
     unsafe {
         let Some((animate, link)) = APP.with_borrow_mut(|a| {
             let a = a.as_mut()?;

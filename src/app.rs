@@ -10,6 +10,8 @@ pub const PAGE: usize = 5;
 pub enum Button {
     Select(usize),
     Enable,
+    Chime,
+    Resume,
     Control(usize),
     Stop,
     Add,
@@ -93,6 +95,7 @@ pub struct App {
     pub animation: Option<(Instant, f32)>,
     pub link: Option<bool>,
     writable: bool,
+    segment_start: usize,
     replacing: Option<usize>,
     pending: Option<Button>,
 }
@@ -117,6 +120,7 @@ impl App {
             animation: None,
             link: None,
             writable,
+            segment_start: 0,
             replacing: None,
             pending: None,
         };
@@ -158,9 +162,35 @@ impl App {
         }
     }
     fn capture(&mut self, c: Capture) {
+        let recorder = if c == Capture::Record {
+            let d = self.draft.as_ref().unwrap();
+            self.segment_start = d.events.len();
+            match Recorder::resume(&d.events, self.profile().interval) {
+                Ok(recorder) => recorder,
+                Err(msg) => {
+                    self.warning = Some(msg);
+                    return;
+                }
+            }
+        } else {
+            Recorder::default()
+        };
         self.running = 0;
         self.capture = Some(c);
-        self.worker.send(Command::Capture(c));
+        self.worker.send(Command::Capture(c, recorder));
+    }
+    fn cancel_segment(&mut self) {
+        self.pending = None;
+        self.capture = None;
+        if let Some(d) = &mut self.draft
+            && (self.segment_start > 0 || d.row.is_some())
+        {
+            d.events.truncate(self.segment_start);
+            d.page = d.events.len().saturating_sub(1) / PAGE;
+        } else {
+            self.draft = None
+        }
+        self.sync();
     }
     fn commit(&mut self) {
         let d = self.draft.as_ref().unwrap();
@@ -226,8 +256,7 @@ impl App {
                     self.running = 0;
                     self.pending = None;
                     if self.capture.take() == Some(Capture::Record) {
-                        self.draft = None;
-                        self.sync()
+                        self.cancel_segment();
                     }
                     self.warning = msg;
                 }
@@ -313,6 +342,17 @@ impl App {
                 self.persist();
             }
             Control(i) => self.capture(Capture::Control(i)),
+            Chime => {
+                let state = !self.s.chime;
+                Arc::make_mut(&mut self.s).chime = state;
+                if self.writable && config::save(&self.s).is_err() {
+                    self.warning = Some("提示音设置保存失败")
+                }
+            }
+            Resume => {
+                self.pending = None;
+                self.capture(Capture::Record)
+            }
             Enable => {
                 self.animation = Some((Instant::now(), self.position()));
                 self.enabled = !self.enabled;
@@ -324,6 +364,7 @@ impl App {
                 self.replacing = None;
                 self.sync();
             }
+            Cancel if self.capture == Some(Capture::Record) => self.cancel_segment(),
             Stop | Cancel => {
                 if b == Stop {
                     self.enabled = false;

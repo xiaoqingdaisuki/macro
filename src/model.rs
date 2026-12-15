@@ -75,11 +75,16 @@ impl Row {
 }
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Settings {
+    #[serde(default = "default_chime")]
+    pub chime: bool,
     #[serde(default = "default_controls")]
     pub controls: [Hotkey; 2],
     pub profiles: [Profile; 4],
     #[serde(default)]
     pub selected: usize,
+}
+fn default_chime() -> bool {
+    true
 }
 fn default_controls() -> [Hotkey; 2] {
     [114, 115].map(|key| Hotkey { key, mods: 0 })
@@ -87,6 +92,7 @@ fn default_controls() -> [Hotkey; 2] {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            chime: default_chime(),
             controls: default_controls(),
             profiles: std::array::from_fn(|_| Profile {
                 hold: false,
@@ -175,16 +181,42 @@ impl Settings {
 #[derive(Default)]
 pub struct Recorder {
     pub events: Vec<Event>,
+    offset: u32,
+    gap: u32,
     start: Option<u32>,
     last: u32,
     held: Vec<Key>,
 }
 impl Recorder {
+    pub fn resume(events: &[Event], interval: u32) -> Result<Self, &'static str> {
+        if events.len() + 2 > MAX_EVENTS {
+            return Err("已达到 1024 个事件上限");
+        }
+        let gap = if events.is_empty() { 0 } else { interval };
+        let offset = events.iter().map(|e| e.ms).sum::<u32>() + gap;
+        if offset >= MAX_MS {
+            return Err("剩余时长不足，请缩短间隔或删除事件");
+        }
+        Ok(Self {
+            events: events.to_vec(),
+            offset,
+            gap,
+            ..Default::default()
+        })
+    }
+    pub fn remaining(&self) -> u32 {
+        MAX_MS - self.offset
+    }
+
     pub fn push(&mut self, key: Key, down: bool, time: u32) -> bool {
         if self.held.contains(&key) == down {
             return true;
         }
-        let start = *self.start.get_or_insert(time);
+        // A resumed segment starts one configured interval after the previous one.
+        if self.start.is_none() {
+            self.last = time.wrapping_sub(self.gap);
+        }
+        let start = *self.start.get_or_insert(time.wrapping_sub(self.offset));
         if time.wrapping_sub(start) > MAX_MS
             || self.events.len() + self.held.len() + 2 > MAX_EVENTS && down
         {
@@ -299,6 +331,29 @@ mod tests {
             binding: Some(Hotkey { key: F12, mods: 7 }),
         });
         assert!(s.validate().is_err());
+    }
+    #[test]
+    fn resume_preserves_edits_excludes_pause_and_caps_total() {
+        let mut r = Recorder::default();
+        r.push(65, true, 100);
+        r.push(65, false, 200);
+        let mut previous = r.finish(201);
+        previous[1].ms = 88;
+        let mut r = Recorder::resume(&previous, 5).unwrap();
+        assert_eq!(r.remaining(), 60000 - 93);
+        r.push(66, true, 99000);
+        let next = r.finish(99050);
+        assert_eq!(&next[..2], previous);
+        assert_eq!((next[2].ms, next[3].ms), (5, 50));
+        assert_eq!(Recorder::resume(&next, 5).unwrap().finish(99), next);
+        assert!(Recorder::resume(&next, 60000).is_err());
+        assert!(Recorder::resume(&vec![next[0]; MAX_EVENTS], 5).is_err());
+    }
+    #[test]
+    fn older_profiles_enable_sound_by_default() {
+        let mut json = serde_json::to_value(Settings::default()).unwrap();
+        json.as_object_mut().unwrap().remove("chime");
+        assert!(serde_json::from_value::<Settings>(json).unwrap().chime);
     }
     #[test]
     fn default_profile_and_control_conflicts() {
