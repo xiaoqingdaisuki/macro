@@ -151,8 +151,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let class = w!("KeyFlow.MainWindow");
-        let mutex = CreateMutexW(null(), 0, w!("Local\\KeyFlow.SingleInstance"));
+        let class = w!("macro.MainWindow");
+        let mutex = CreateMutexW(null(), 0, w!("Local\\macro.SingleInstance"));
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
             let existing = FindWindowW(class, null());
             if !existing.is_null() {
@@ -175,7 +175,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             0,
             class,
-            w!("KeyFlow  ·  键序"),
+            w!("老情按键"),
             STYLE,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
             (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
@@ -190,7 +190,7 @@ fn main() {
             MessageBoxW(
                 null_mut(),
                 w!("无法创建主窗口"),
-                w!("KeyFlow"),
+                w!("老情按键"),
                 MB_ICONERROR,
             );
             return;

@@ -10,7 +10,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 fn path() -> io::Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?;
-    Ok(PathBuf::from(base).join("KeyFlow").join("settings.json"))
+    Ok(PathBuf::from(base)
+        .join(env!("CARGO_PKG_NAME"))
+        .join("settings.json"))
 }
 pub fn load() -> io::Result<Settings> {
     let file = path()?;

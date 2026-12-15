@@ -4,6 +4,7 @@ use crate::{
     hooks::Capture,
     model::*,
 };
+use std::sync::Arc;
 
 pub const PAGE: usize = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub enum Button {
     Page(usize),
     Detail(usize, usize),
     Back,
+    Dismiss,
     Cancel,
     Accept,
 }
@@ -29,7 +31,7 @@ pub type Rect = [i32; 4];
 
 pub struct App {
     pub worker: Worker,
-    pub s: Settings,
+    pub s: Arc<Settings>,
     pub enabled: bool,
     pub selected: usize,
     pub page: usize,
@@ -37,8 +39,7 @@ pub struct App {
     pub capture: Option<Capture>,
     pub detail: Option<(usize, usize)>,
     pub edit: Option<String>,
-    pub status: &'static str,
-    pub error: bool,
+    pub warning: Option<&'static str>,
     pub buttons: Vec<(Button, Rect)>,
     pub focus: Option<usize>,
     pub dpi: i32,
@@ -49,7 +50,7 @@ impl App {
     pub fn new(window: usize, dpi: i32) -> Self {
         let stored = config::load();
         let writable = stored.is_ok();
-        let s = stored.unwrap_or_default();
+        let s = Arc::new(stored.unwrap_or_default());
         let mut app = Self {
             worker: Worker::new(window),
             enabled: !s.disabled,
@@ -60,8 +61,7 @@ impl App {
             capture: None,
             detail: None,
             edit: None,
-            status: "",
-            error: false,
+            warning: None,
             buttons: vec![],
             focus: None,
             dpi,
@@ -76,17 +76,16 @@ impl App {
     fn sync(&mut self) {
         self.running = None;
         self.worker
-            .send(Command::Apply(Box::new(self.s.clone()), self.enabled));
+            .send(Command::Apply(Arc::clone(&self.s), self.enabled));
         if !self.writable {
-            self.warn("配置读取失败，已保护原文件。本次更改仅临时有效")
+            self.warn("配置读取失败，原文件已保留，本次仅临时使用")
         }
     }
     fn warn(&mut self, msg: &'static str) {
-        self.status = msg;
-        self.error = true
+        self.warning = Some(msg)
     }
     fn change(&mut self, f: impl FnOnce(&mut Profile)) {
-        let mut next = self.s.clone();
+        let mut next = (*self.s).clone();
         f(&mut next.profiles[self.selected]);
         self.commit(next)
     }
@@ -95,12 +94,17 @@ impl App {
             self.warn(msg);
             return;
         }
-        self.s = next;
+        self.s = Arc::new(next);
         self.sync();
         self.save();
         self.page = self
             .page
             .min(self.profile().rows.len().saturating_sub(1) / PAGE);
+    }
+    fn interval(&mut self, ms: u32) {
+        if self.profile().interval != ms {
+            self.change(|p| p.interval = ms)
+        }
     }
     fn save(&mut self) {
         if self.writable && config::save(&self.s).is_err() {
@@ -121,15 +125,15 @@ impl App {
     }
     pub fn receive(&mut self) {
         while let Ok(n) = self.worker.rx.try_recv() {
-            self.status = "";
-            self.error = false;
+            self.warning = None;
             match n {
                 Notice::Disarmed => {
                     self.running = None;
                     self.capture = None;
                     self.enabled = false;
-                    self.s.disabled = true;
-                    self.status = "紧急停止，已停用全部热键";
+                    Arc::make_mut(&mut self.s).disabled = true;
+                    self.edit = None;
+                    self.detail = None;
                     self.save();
                 }
                 Notice::Order => {
@@ -137,9 +141,6 @@ impl App {
                     self.edit = None;
                     self.detail = None;
                     self.click(Button::Order(!self.profile().simultaneous));
-                    if !self.error {
-                        self.status = "执行顺序已切换，按触发键继续"
-                    }
                 }
                 Notice::Running(i) => {
                     self.detail = None;
@@ -151,7 +152,7 @@ impl App {
                 Notice::Idle(msg) => {
                     self.running = None;
                     self.capture = None;
-                    self.status = msg;
+                    self.warning = msg;
                 }
                 Notice::Failed => {
                     self.running = None;
@@ -165,7 +166,7 @@ impl App {
                         Capture::Add => self.append(Action::Tap(h.key)),
                         Capture::Trigger => self.change(|p| p.trigger = h),
                         Capture::Pause | Capture::Order => {
-                            let mut next = self.s.clone();
+                            let mut next = (*self.s).clone();
                             if c == Capture::Pause {
                                 next.pause = h
                             } else {
@@ -182,11 +183,6 @@ impl App {
                         self.warn("未录制到按键")
                     } else {
                         self.append(Action::Macro(events));
-                        self.status = if self.error {
-                            self.status
-                        } else {
-                            "录制完成，已按原始时序加入执行列表"
-                        }
                     }
                 }
                 _ => {}
@@ -196,8 +192,7 @@ impl App {
     pub fn click(&mut self, b: Button) {
         use Button::*;
         self.focus = None;
-        self.status = "";
-        self.error = false;
+        self.warning = None;
         if self.edit.is_some() && !matches!(b, Cancel | Accept | Stop) {
             return;
         }
@@ -211,7 +206,7 @@ impl App {
             }
             Enable => {
                 self.enabled = !self.enabled;
-                self.s.disabled = !self.enabled;
+                Arc::make_mut(&mut self.s).disabled = !self.enabled;
                 self.sync();
                 self.save();
             }
@@ -234,10 +229,17 @@ impl App {
                 self.capture = Some(c);
                 self.worker.send(Command::Capture(c));
             }
-            Hold(hold) => self.change(|p| p.hold = hold),
+            Hold(hold) => {
+                if self.profile().hold != hold {
+                    self.change(|p| p.hold = hold)
+                }
+            }
             Order(sim) => {
+                if self.profile().simultaneous == sim {
+                    return;
+                }
                 if sim && self.profile().has_macro() {
-                    self.warn("录制宏需依次执行，请先移除宏再切换");
+                    self.warn("含录制宏时仅支持依次执行");
                     return;
                 }
                 self.change(|p| p.simultaneous = sim)
@@ -248,23 +250,31 @@ impl App {
                     if let Ok(ms) = v.parse::<u32>()
                         && (1..=MAX_MS).contains(&ms)
                     {
-                        self.change(|p| p.interval = ms)
+                        self.interval(ms)
                     } else {
-                        self.warn("请输入 1 至 60000 之间的整数")
+                        self.warn("间隔范围为 1–60000 ms")
                     }
                 }
             }
-            Adjust(d) => {
-                self.change(|p| p.interval = p.interval.saturating_add_signed(d).clamp(1, MAX_MS))
-            }
+            Adjust(d) => self.interval(
+                self.profile()
+                    .interval
+                    .saturating_add_signed(d)
+                    .clamp(1, MAX_MS),
+            ),
             Check(i) => self.change(|p| p.rows[i].enabled = !p.rows[i].enabled),
-            Shift(i, d) => self.change(|p| p.rows.swap(i, i.saturating_add_signed(d as isize))),
+            Shift(i, d) => {
+                let target = i.saturating_add_signed(d as isize);
+                self.change(|p| p.rows.swap(i, target));
+                self.page = target / PAGE;
+            }
             Remove(i) => self.change(|p| {
                 p.rows.remove(i);
             }),
             Page(i) => self.page = i,
             Detail(i, j) => self.detail = Some((i, j)),
             Back => self.detail = None,
+            Dismiss => {}
         }
     }
     pub fn key(&mut self, k: usize, shift: bool) {

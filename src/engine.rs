@@ -4,8 +4,8 @@ use crate::{
     model::*,
 };
 use std::{
-    mem::size_of,
     ptr::{null, null_mut},
+    sync::Arc,
     sync::mpsc::{self, Receiver, Sender},
     thread,
     time::{Duration, Instant},
@@ -18,7 +18,7 @@ use windows_sys::Win32::{
 
 pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
-    Apply(Box<Settings>, bool),
+    Apply(Arc<Settings>, bool),
     Capture(Capture),
     Stop,
     Quit,
@@ -27,7 +27,7 @@ pub enum Notice {
     Disarmed,
     Order,
     Running(usize),
-    Idle(&'static str),
+    Idle(Option<&'static str>),
     Captured(Capture, Hotkey),
     Recorded(Vec<Event>),
     Failed,
@@ -144,6 +144,21 @@ impl Drop for Timer {
     }
 }
 
+#[cfg(not(test))]
+fn submit(events: &[INPUT]) -> usize {
+    unsafe {
+        SendInput(
+            events.len() as u32,
+            events.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        ) as usize
+    }
+}
+
+// Tests must never send real input, including cleanup on drop.
+#[cfg(test)]
+use tests::submit;
+
 struct Step {
     native: Vec<INPUT>,
     batch: Batch,
@@ -182,13 +197,7 @@ impl Playback {
     }
     fn advance(&mut self) -> bool {
         let step = &self.steps[self.cursor];
-        let n = unsafe {
-            SendInput(
-                step.native.len() as u32,
-                step.native.as_ptr(),
-                size_of::<INPUT>() as i32,
-            )
-        } as usize;
+        let n = submit(&step.native);
         for &(k, down) in &step.batch.edges[..n] {
             if down {
                 self.held.push(k)
@@ -220,10 +229,7 @@ impl Playback {
 impl Drop for Playback {
     fn drop(&mut self) {
         for k in self.held.drain(..).rev() {
-            let up = input(k, false);
-            unsafe {
-                SendInput(1, &up, size_of::<INPUT>() as i32);
-            }
+            submit(&[input(k, false)]);
         }
     }
 }
@@ -232,7 +238,7 @@ struct Engine {
     window: usize,
     tx: Sender<Notice>,
     hooks: Hooks,
-    settings: Box<Settings>,
+    settings: Arc<Settings>,
     enabled: bool,
     play: Option<Playback>,
     capture: Option<Capture>,
@@ -245,7 +251,7 @@ impl Engine {
             window,
             tx,
             hooks: Hooks::default(),
-            settings: Box::default(),
+            settings: Arc::default(),
             enabled: false,
             play: None,
             capture: None,
@@ -274,7 +280,7 @@ impl Engine {
         self.capture = None;
         self.recorder = Recorder::default();
     }
-    fn stop(&mut self, msg: &'static str) {
+    fn stop(&mut self, msg: Option<&'static str>) {
         let capturing = self.capture.is_some();
         self.reset();
         self.notify(Notice::Idle(msg));
@@ -295,7 +301,7 @@ impl Engine {
                     + Duration::from_secs(if mode == Capture::Record { 60 } else { 15 });
             }
             Command::Stop => {
-                self.notify(Notice::Idle("已停止"));
+                self.notify(Notice::Idle(None));
             }
             Command::Quit => return,
         }
@@ -310,7 +316,7 @@ impl Engine {
                 }
                 if self.play.as_ref().is_some_and(|r| r.slot == slot) {
                     if !p.hold {
-                        self.stop("已暂停")
+                        self.stop(None)
                     }
                 } else {
                     self.play = None;
@@ -322,7 +328,7 @@ impl Engine {
                 if let Some(r) = &self.play {
                     let p = &self.settings.profiles[r.slot];
                     if p.hold && (p.trigger.key == k || p.trigger.mods & mods != p.trigger.mods) {
-                        self.stop("已松开触发键")
+                        self.stop(None)
                     }
                 }
             }
@@ -332,12 +338,11 @@ impl Engine {
                 self.configure();
                 self.notify(Notice::Disarmed);
             }
-            Signal::Stop => self.stop("已停止"),
+            Signal::Stop | Signal::Cancel => self.stop(None),
             Signal::Order => {
                 self.play = None;
                 self.notify(Notice::Order)
             }
-            Signal::Cancel => self.stop("已取消采集"),
             Signal::Captured(mode, h) if self.capture == Some(mode) => {
                 self.reset();
                 self.notify(Notice::Captured(mode, h));
@@ -345,7 +350,7 @@ impl Engine {
             }
             Signal::Record(k, d, time) if self.capture == Some(Capture::Record) => {
                 if !self.recorder.push(k, d, time) {
-                    self.stop("超过录制上限，录制已取消")
+                    self.stop(Some("超过录制上限，录制已取消"))
                 }
             }
             Signal::Finish(time) if self.capture == Some(Capture::Record) => {
@@ -367,19 +372,19 @@ impl Engine {
     fn tick(&mut self) {
         if let Some(run) = self.play.as_mut() {
             if unsafe { GetForegroundWindow() } as usize != run.target {
-                self.stop("已切换窗口，自动停止");
+                self.stop(None);
             } else if Instant::now() >= run.due {
                 if run.pointer_outside() {
-                    self.stop("鼠标移出目标窗口，已停止");
+                    self.stop(Some("鼠标移出目标窗口，已停止"));
                 } else if !run.advance() {
-                    self.stop("输入发送失败，已停止。请检查目标程序权限");
+                    self.stop(Some("输入发送失败，已停止。请检查目标程序权限"));
                 }
             }
         } else if self.capture.is_some()
             && (Instant::now() >= self.expires
                 || unsafe { GetForegroundWindow() } as usize != self.window)
         {
-            self.stop("窗口切换或超时，已取消采集");
+            self.stop(None);
         }
     }
 }
@@ -387,12 +392,23 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    // Exercise the state machine without ticking, sending input, or installing hooks.
+    use std::cell::{Cell, RefCell};
+    thread_local! {
+        static NEXT_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
+        static SENT: RefCell<Vec<INPUT>> = const {RefCell::new(Vec::new())};
+    }
+    pub(super) fn submit(events: &[INPUT]) -> usize {
+        let n = NEXT_LIMIT.replace(usize::MAX).min(events.len());
+        SENT.with_borrow_mut(|log| log.extend_from_slice(&events[..n]));
+        n
+    }
+
     fn engine(hold: bool) -> Engine {
+        SENT.with_borrow_mut(Vec::clear);
         let (tx, _) = mpsc::channel();
         let mut e = Engine::new(0, tx);
         e.enabled = true;
-        let p = &mut e.settings.profiles[0];
+        let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
         p.hold = hold;
         p.trigger.mods = 1;
         p.rows.push(Row {
@@ -432,5 +448,94 @@ mod tests {
         e.signal(Signal::Emergency);
         e.signal(Signal::Trigger(0, 1));
         assert!(!e.enabled && e.play.is_none());
+    }
+    #[test]
+    fn partial_batch_releases_only_accepted_inputs_in_reverse() {
+        let mut e = engine(false);
+        let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
+        p.simultaneous = true;
+        p.rows.push(Row {
+            enabled: true,
+            action: Action::Tap(6),
+        });
+        p.rows.push(Row {
+            enabled: true,
+            action: Action::Tap(66),
+        });
+        e.signal(Signal::Trigger(0, 1));
+        NEXT_LIMIT.set(2);
+        assert!(!e.play.as_mut().unwrap().advance());
+        e.stop(None);
+        SENT.with_borrow(|sent| unsafe {
+            assert_eq!(sent.len(), 4);
+            assert_eq!(sent[1].Anonymous.mi.dwFlags, MOUSEEVENTF_XDOWN);
+            assert_eq!(sent[2].Anonymous.mi.dwFlags, MOUSEEVENTF_XUP);
+            assert_eq!(sent[2].Anonymous.mi.mouseData, 2);
+            assert_eq!(sent[3].Anonymous.ki.wScan, sent[0].Anonymous.ki.wScan);
+            assert_ne!(sent[3].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
+        });
+    }
+    #[test]
+    fn interrupted_recording_releases_mouse_on_stop_switch_focus_loss_and_exit() {
+        for scenario in 0..5 {
+            for k in [1, 2, 4, 5, 6] {
+                let mut e = engine(false);
+                let s = Arc::make_mut(&mut e.settings);
+                s.profiles[1].rows = s.profiles[0].rows.clone();
+                s.profiles[0].rows[0].action = Action::Macro(vec![
+                    Event {
+                        key: k,
+                        down: true,
+                        ms: 0,
+                    },
+                    Event {
+                        key: k,
+                        down: false,
+                        ms: 5000,
+                    },
+                ]);
+                e.signal(Signal::Trigger(0, usize::MAX));
+                assert!(e.play.as_mut().unwrap().advance());
+                match scenario {
+                    0 => e.signal(Signal::Stop),
+                    1 => e.signal(Signal::Trigger(1, 1)),
+                    2 => e.tick(),
+                    3 => e.signal(Signal::Emergency),
+                    _ => drop(e),
+                }
+                SENT.with_borrow(|sent| unsafe {
+                    assert_eq!(sent.len(), 2);
+                    assert_eq!(
+                        sent[1].Anonymous.mi.dwFlags,
+                        input(k, false).Anonymous.mi.dwFlags
+                    );
+                    assert_eq!(
+                        sent[1].Anonymous.mi.mouseData,
+                        input(k, false).Anonymous.mi.mouseData
+                    );
+                });
+            }
+        }
+    }
+    #[test]
+    fn rapid_toggle_with_minimum_interval_leaves_no_held_key() {
+        let mut e = engine(false);
+        Arc::make_mut(&mut e.settings).profiles[0].interval = 1;
+        for _ in 0..1000 {
+            e.signal(Signal::Trigger(0, 1));
+            assert!(e.play.as_mut().unwrap().advance());
+            e.signal(Signal::Trigger(0, 1));
+            assert!(e.deadline().is_none());
+        }
+        SENT.with_borrow(|sent| assert_eq!(sent.len(), 2000));
+    }
+    #[test]
+    fn failed_submission_does_not_create_phantom_key_up() {
+        let mut e = engine(false);
+        e.signal(Signal::Trigger(0, 1));
+        NEXT_LIMIT.set(0);
+        assert!(!e.play.as_mut().unwrap().advance());
+        drop(e);
+        SENT.with_borrow(|sent| assert!(sent.is_empty()));
     }
 }

@@ -1,8 +1,12 @@
 [package]
-name = "keyflow"
+name = "macro"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+[[bin]]
+name = "老情按键"
+path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -20,3 +24,10 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Avoid MinGW failing to open intermediate objects with a Chinese target name.
+[profile.dev]
+lto = true
+
+[profile.dev.package.macro]
+codegen-units = 1
