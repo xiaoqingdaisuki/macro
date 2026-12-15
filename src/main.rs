@@ -1,0 +1,208 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+mod app;
+mod config;
+mod engine;
+mod hooks;
+mod input;
+mod model;
+mod view;
+
+use app::{App, Button};
+use std::{
+    cell::{Cell, RefCell},
+    ptr::{null, null_mut},
+};
+use view::{HEIGHT, WIDTH, scale};
+use windows_sys::{
+    Win32::{
+        Foundation::*,
+        Graphics::Gdi::*,
+        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        UI::{HiDpi::*, Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::*},
+    },
+    core::w,
+};
+
+thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
+thread_local! {static PRESSED:Cell<Option<Button>>=const{Cell::new(None)};}
+const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+fn dimensions(dpi: i32) -> (i32, i32) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: scale(WIDTH, dpi),
+        bottom: scale(HEIGHT, dpi),
+    };
+    unsafe {
+        AdjustWindowRectExForDpi(&mut r, STYLE, 0, 0, dpi as u32);
+    }
+    (r.right - r.left, r.bottom - r.top)
+}
+fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
+    APP.with_borrow_mut(|a| {
+        if let Some(app) = a {
+            f(app);
+            app.buttons.clear()
+        }
+    });
+    unsafe {
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
+    }
+}
+fn hit(x: i32, y: i32) -> Option<Button> {
+    APP.with_borrow(|a| {
+        let a = a.as_ref()?;
+        a.buttons
+            .iter()
+            .find(|(_, [l, t, w, h])| {
+                x >= scale(*l, a.dpi)
+                    && y >= scale(*t, a.dpi)
+                    && x < scale(l + w, a.dpi)
+                    && y < scale(t + h, a.dpi)
+            })
+            .map(|(b, _)| *b)
+    })
+}
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_ERASEBKGND => return 1,
+            WM_PAINT => {
+                APP.with_borrow_mut(|a| {
+                    if let Some(app) = a {
+                        view::paint(hwnd, app)
+                    } else {
+                        ValidateRect(hwnd, null());
+                    }
+                });
+                return 0;
+            }
+            WM_LBUTTONDOWN => {
+                PRESSED.set(hit(l as i16 as i32, (l >> 16) as i16 as i32));
+                return 0;
+            }
+            WM_LBUTTONUP => {
+                if let Some(b) = PRESSED.take()
+                    && Some(b) == hit(l as i16 as i32, (l >> 16) as i16 as i32)
+                {
+                    update(hwnd, |a| a.click(b))
+                }
+                return 0;
+            }
+            WM_SETCURSOR if l as u16 == HTCLIENT as u16 => {
+                let mut pt = POINT::default();
+                GetCursorPos(&mut pt);
+                ScreenToClient(hwnd, &mut pt);
+                let id = if hit(pt.x, pt.y).is_some() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                SetCursor(LoadCursorW(null_mut(), id));
+                return 1;
+            }
+            WM_KEYDOWN => {
+                update(hwnd, |a| a.key(w, GetKeyState(16) < 0));
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let dpi = (w & 65535) as i32;
+                let r = &*(l as *const RECT);
+                let (width, height) = dimensions(dpi);
+                APP.with_borrow_mut(|a| {
+                    if let Some(app) = a {
+                        app.dpi = dpi
+                    }
+                });
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            engine::CHANGED => {
+                update(hwnd, App::receive);
+                return 0;
+            }
+            WM_POWERBROADCAST if w == 4 => {
+                update(hwnd, |a| a.click(Button::Stop));
+                return 1;
+            }
+            WM_DESTROY => {
+                APP.with_borrow_mut(|a| {
+                    a.take();
+                });
+                PostQuitMessage(0);
+                return 0;
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+}
+
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let class = w!("KeyFlow.MainWindow");
+        let mutex = CreateMutexW(null(), 0, w!("Local\\KeyFlow.SingleInstance"));
+        if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(class, null());
+            if !existing.is_null() {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            return;
+        }
+        let instance = GetModuleHandleW(null());
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: class,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            ..Default::default()
+        };
+        RegisterClassW(&wc);
+        let (width, height) = dimensions(GetDpiForSystem() as i32);
+        let hwnd = CreateWindowExW(
+            0,
+            class,
+            w!("KeyFlow  ·  键序"),
+            STYLE,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            MessageBoxW(
+                null_mut(),
+                w!("无法创建主窗口"),
+                w!("KeyFlow"),
+                MB_ICONERROR,
+            );
+            return;
+        }
+        let app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
+        APP.with_borrow_mut(|a| *a = Some(app));
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        CloseHandle(mutex);
+    }
+}
