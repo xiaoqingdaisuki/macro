@@ -231,15 +231,15 @@ impl Canvas {
     fn header(&mut self, a: &App) {
         self.block([0, 0, WIDTH, 42], WHITE, 0);
         self.left([14, 0, 172, 42], "老情按键", 3, TEXT);
-        let check = [159, 14, 14, 14];
+        let check = [134, 14, 14, 14];
         if a.s.chime {
             self.block(check, BLUE, 4);
             self.mid(check, "✓", 0, WHITE);
         } else {
             self.panel(check, WHITE, MUTED, 4)
         }
-        self.left([178, 0, 43, 42], "提示音", 1, SUB);
-        self.hit([153, 5, 69, 32], Button::Chime);
+        self.left([153, 0, 70, 42], "开启提示音", 1, SUB);
+        self.hit([128, 5, 96, 32], Button::Chime);
         self.mid([224, 0, 101, 42], "<by 唯满侠-墙纸>", 0, SUB);
         self.icon(330, false);
         self.icon(373, true);
