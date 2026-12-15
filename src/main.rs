@@ -46,8 +46,39 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
         }
     });
     unsafe {
+        let Some((animate, link)) = APP.with_borrow_mut(|a| {
+            let a = a.as_mut()?;
+            if a.animation
+                .is_some_and(|(start, _)| start.elapsed().as_millis() >= 160)
+            {
+                a.animation = None
+            }
+            Some((a.animation.is_some(), a.link.take()))
+        }) else {
+            return;
+        };
+        if animate {
+            SetTimer(hwnd, 1, 15, None);
+        } else {
+            KillTimer(hwnd, 1);
+        }
         InvalidateRect(hwnd, null(), 0);
         UpdateWindow(hwnd);
+        if let Some(project) = link {
+            let url = if project {
+                w!("https://github.com/xiaoqingdaisuki/macro")
+            } else {
+                w!("https://github.com/xiaoqingdaisuki")
+            };
+            windows_sys::Win32::UI::Shell::ShellExecuteW(
+                hwnd,
+                w!("open"),
+                url,
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
 fn hit(x: i32, y: i32) -> Option<Button> {
@@ -67,6 +98,10 @@ fn hit(x: i32, y: i32) -> Option<Button> {
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     unsafe {
         match msg {
+            WM_TIMER if w == 1 => {
+                update(hwnd, |_| {});
+                return 0;
+            }
             WM_ERASEBKGND => return 1,
             WM_PAINT => {
                 APP.with_borrow_mut(|a| {

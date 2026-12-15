@@ -4,185 +4,262 @@ use crate::{
     hooks::Capture,
     model::*,
 };
-use std::sync::Arc;
-
+use std::{sync::Arc, time::Instant};
 pub const PAGE: usize = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Select(usize),
     Enable,
     Stop,
-    Capture(Capture),
+    Add,
+    Record,
     Hold(bool),
     Order(bool),
-    Edit,
-    Adjust(i32),
+    Interval(Option<usize>),
     Check(usize),
     Shift(usize, i32),
     Remove(usize),
     Page(usize),
-    Detail(usize, usize),
-    Back,
-    Dismiss,
+    Detail(usize),
     Cancel,
     Accept,
+    Dismiss,
+    Bind,
+    Replace(usize),
+    Finish,
+    DeleteEvent(usize),
+    Link(bool),
 }
 pub type Rect = [i32; 4];
-
+#[derive(Default)]
+pub struct Draft {
+    pub row: Option<usize>,
+    pub events: Vec<Event>,
+    pub binding: Option<Hotkey>,
+    pub page: usize,
+}
+impl Draft {
+    fn pair(&self, i: usize) -> usize {
+        let e = self.events[i];
+        if e.down {
+            (i + 1..self.events.len()).find(|&j| self.events[j].key == e.key)
+        } else {
+            (0..i).rev().find(|&j| self.events[j].key == e.key)
+        }
+        .unwrap_or(i)
+    }
+    fn replace(&mut self, i: usize, key: Key) -> bool {
+        let j = self.pair(i);
+        let (start, end) = (i.min(j), i.max(j));
+        if key != self.events[i].key
+            && (self.events[..start]
+                .iter()
+                .rev()
+                .find(|e| e.key == key)
+                .is_some_and(|e| e.down)
+                || self.events[start..end].iter().any(|e| e.key == key))
+        {
+            return false;
+        }
+        self.events[i].key = key;
+        self.events[j].key = key;
+        true
+    }
+    fn delete(&mut self, i: usize) {
+        let j = self.pair(i);
+        self.events.remove(i.max(j));
+        if i != j {
+            self.events.remove(i.min(j));
+        }
+        self.page = self.page.min(self.events.len().saturating_sub(1) / PAGE);
+    }
+}
 pub struct App {
     pub worker: Worker,
     pub s: Arc<Settings>,
     pub enabled: bool,
-    pub selected: usize,
     pub page: usize,
-    pub running: Option<usize>,
+    pub running: u64,
     pub capture: Option<Capture>,
-    pub detail: Option<(usize, usize)>,
-    pub edit: Option<String>,
+    pub edit: Option<(Option<usize>, String)>,
+    pub draft: Option<Draft>,
     pub warning: Option<&'static str>,
     pub buttons: Vec<(Button, Rect)>,
     pub focus: Option<usize>,
     pub dpi: i32,
+    pub animation: Option<(Instant, f32)>,
+    pub link: Option<bool>,
     writable: bool,
+    replacing: Option<usize>,
+    pending: Option<Button>,
 }
-
 impl App {
     pub fn new(window: usize, dpi: i32) -> Self {
         let stored = config::load();
         let writable = stored.is_ok();
-        let s = Arc::new(stored.unwrap_or_default());
-        let mut app = Self {
+        let mut a = Self {
             worker: Worker::new(window),
-            enabled: !s.disabled,
-            s,
-            selected: 0,
+            s: Arc::new(stored.unwrap_or_default()),
+            enabled: false,
             page: 0,
-            running: None,
+            running: 0,
             capture: None,
-            detail: None,
             edit: None,
+            draft: None,
             warning: None,
             buttons: vec![],
             focus: None,
             dpi,
+            animation: None,
+            link: None,
             writable,
+            replacing: None,
+            pending: None,
         };
-        app.sync();
-        app
+        a.sync();
+        a
     }
     pub fn profile(&self) -> &Profile {
-        &self.s.profiles[self.selected]
+        &self.s.profiles[self.s.selected]
     }
     fn sync(&mut self) {
-        self.running = None;
-        self.worker
-            .send(Command::Apply(Arc::clone(&self.s), self.enabled));
+        self.running = 0;
+        self.worker.send(Command::Apply(
+            self.s.clone(),
+            self.enabled && self.draft.is_none() && self.edit.is_none(),
+        ));
         if !self.writable {
-            self.warn("配置读取失败，原文件已保留，本次仅临时使用")
+            self.warning = Some("配置读取失败，修改仅本次有效")
         }
     }
-    fn warn(&mut self, msg: &'static str) {
-        self.warning = Some(msg)
-    }
-    fn change(&mut self, f: impl FnOnce(&mut Profile)) {
+    fn change(&mut self, f: impl FnOnce(&mut Profile)) -> bool {
         let mut next = (*self.s).clone();
-        f(&mut next.profiles[self.selected]);
-        self.commit(next)
-    }
-    fn commit(&mut self, next: Settings) {
+        f(&mut next.profiles[next.selected]);
         if let Err(msg) = next.validate() {
-            self.warn(msg);
-            return;
+            self.warning = Some(msg);
+            return false;
         }
         self.s = Arc::new(next);
-        self.sync();
-        self.save();
+        self.persist();
         self.page = self
             .page
             .min(self.profile().rows.len().saturating_sub(1) / PAGE);
+        true
     }
-    fn interval(&mut self, ms: u32) {
-        if self.profile().interval != ms {
-            self.change(|p| p.interval = ms)
-        }
-    }
-    fn save(&mut self) {
+    fn persist(&mut self) {
+        self.sync();
         if self.writable && config::save(&self.s).is_err() {
-            self.warn("未能写入配置，本次更改仅临时有效")
+            self.warning = Some("配置保存失败")
         }
     }
-    fn append(&mut self, a: Action) {
-        self.change(move |p| {
-            if matches!(a, Action::Macro(_)) {
-                p.simultaneous = false
+    fn capture(&mut self, c: Capture) {
+        self.running = 0;
+        self.capture = Some(c);
+        self.worker.send(Command::Capture(c));
+    }
+    fn commit(&mut self) {
+        let d = self.draft.as_ref().unwrap();
+        if d.events.is_empty() {
+            self.warning = Some("请先录制按键");
+            return;
+        }
+        if d.binding.is_none() {
+            self.pending = Some(Button::Accept);
+            self.capture(Capture::Trigger);
+            return;
+        }
+        let row = d.row;
+        let entry = Row {
+            enabled: row.is_none_or(|i| self.profile().rows[i].enabled),
+            binding: d.binding,
+            action: Action::Macro(d.events.clone()),
+        };
+        if self.change(|p| {
+            if let Some(i) = row {
+                p.rows[i] = entry
+            } else {
+                p.rows.push(entry)
             }
-            p.rows.push(Row {
-                enabled: true,
-                action: a,
-            });
-        });
-        self.page = self.profile().rows.len().saturating_sub(1) / PAGE;
+        }) {
+            self.draft = None;
+            self.page = row.unwrap_or(self.profile().rows.len() - 1) / PAGE;
+            self.sync()
+        }
+    }
+    pub fn position(&self) -> f32 {
+        let to = self.enabled as u8 as f32;
+        if let Some((start, from)) = self.animation {
+            let t = (start.elapsed().as_secs_f32() / 0.16).min(1.);
+            from + (to - from) * t * t * (3. - 2. * t)
+        } else {
+            to
+        }
     }
     pub fn receive(&mut self) {
         while let Ok(n) = self.worker.rx.try_recv() {
-            self.warning = None;
             match n {
-                Notice::Disarmed => {
-                    self.running = None;
-                    self.capture = None;
+                Notice::Disarmed | Notice::Failed => {
                     self.enabled = false;
-                    Arc::make_mut(&mut self.s).disabled = true;
-                    self.edit = None;
-                    self.detail = None;
-                    self.save();
-                }
-                Notice::Order => {
-                    self.running = None;
-                    self.edit = None;
-                    self.detail = None;
-                    self.click(Button::Order(!self.profile().simultaneous));
-                }
-                Notice::Running(i) => {
-                    self.detail = None;
-                    self.edit = None;
-                    self.running = Some(i);
-                    self.selected = i;
-                    self.page = 0;
-                }
-                Notice::Idle(msg) => {
-                    self.running = None;
+                    self.running = 0;
                     self.capture = None;
+                    self.edit = None;
+                    self.draft = None;
+                    self.pending = None;
+                    self.replacing = None;
+                    self.animation = None;
+                    if matches!(n, Notice::Failed) {
+                        self.warning = Some("监听失败，已停止")
+                    }
+                }
+                Notice::Running(mask) => self.running = mask,
+                Notice::Idle(msg) => {
+                    self.running = 0;
+                    self.pending = None;
+                    if self.capture.take() == Some(Capture::Record) {
+                        self.draft = None;
+                        self.sync()
+                    }
                     self.warning = msg;
                 }
-                Notice::Failed => {
-                    self.running = None;
-                    self.enabled = false;
-                    self.capture = None;
-                    self.warn("按键监听启动失败，请重新启用热键")
-                }
-                Notice::Captured(c, h) if self.capture == Some(c) => {
-                    self.capture = None;
-                    match c {
-                        Capture::Add => self.append(Action::Tap(h.key)),
-                        Capture::Trigger => self.change(|p| p.trigger = h),
-                        Capture::Pause | Capture::Order => {
-                            let mut next = (*self.s).clone();
-                            if c == Capture::Pause {
-                                next.pause = h
-                            } else {
-                                next.order = h
-                            }
-                            self.commit(next)
-                        }
-                        Capture::Record => {}
+                Notice::Progress(event) => {
+                    if self.capture == Some(Capture::Record)
+                        && let Some(d) = &mut self.draft
+                    {
+                        d.page = d.events.len() / PAGE;
+                        d.events.push(event)
                     }
                 }
                 Notice::Recorded(events) if self.capture == Some(Capture::Record) => {
                     self.capture = None;
-                    if events.is_empty() {
-                        self.warn("未录制到按键")
-                    } else {
-                        self.append(Action::Macro(events));
+                    if let Some(d) = &mut self.draft {
+                        d.events = events;
+                        d.page = d.events.len().saturating_sub(1) / PAGE;
+                    }
+                    if let Some(b) = self.pending.take() {
+                        self.click(b)
+                    }
+                }
+                Notice::Captured(c, h) if self.capture == Some(c) => {
+                    self.capture = None;
+                    if let Some(d) = &mut self.draft {
+                        if c == Capture::Trigger {
+                            d.binding = Some(h);
+                            if self.pending.take() == Some(Button::Accept) {
+                                self.commit()
+                            }
+                        } else if let Some(i) = self.replacing.take()
+                            && !d.replace(i, h.key)
+                        {
+                            self.warning = Some("该键在此期间已按下")
+                        }
+                    } else if self.change(|p| {
+                        p.rows.push(Row {
+                            enabled: true,
+                            binding: None,
+                            action: Action::Tap(h.key),
+                        })
+                    }) {
+                        self.page = (self.profile().rows.len() - 1) / PAGE;
                     }
                 }
                 _ => {}
@@ -193,87 +270,131 @@ impl App {
         use Button::*;
         self.focus = None;
         self.warning = None;
-        if self.edit.is_some() && !matches!(b, Cancel | Accept | Stop) {
+        if self.capture == Some(Capture::Record)
+            && matches!(b, Replace(_) | Interval(_) | DeleteEvent(_) | Bind)
+        {
+            self.pending = Some(b);
+            self.worker.send(Command::Finish);
             return;
         }
-        if self.capture.is_some() && !matches!(b, Stop | Cancel) {
+        if self.capture.is_some() && !matches!(b, Stop | Finish | Accept | Cancel) {
             return;
         }
         match b {
+            Link(project) => self.link = Some(project),
             Select(i) => {
-                self.selected = i;
+                if i == self.s.selected {
+                    return;
+                }
                 self.page = 0;
+                Arc::make_mut(&mut self.s).selected = i;
+                self.persist();
             }
             Enable => {
+                self.animation = Some((Instant::now(), self.position()));
                 self.enabled = !self.enabled;
-                Arc::make_mut(&mut self.s).disabled = !self.enabled;
-                self.sync();
-                self.save();
+                self.sync()
             }
             Stop | Cancel => {
-                self.edit = None;
-                self.detail = None;
-                self.capture = None;
-                self.worker.send(Command::Stop);
+                if b == Stop {
+                    self.enabled = false;
+                    self.animation = None
+                }
+                if self.edit.take().is_none() || b == Stop {
+                    self.draft = None;
+                    self.capture = None;
+                    self.replacing = None
+                }
+                self.sync()
             }
-            Capture(c) => {
-                if matches!(
-                    c,
-                    crate::hooks::Capture::Add | crate::hooks::Capture::Record
-                ) && self.profile().rows.len() >= MAX_ROWS
-                {
-                    self.warn("每个方案最多 64 项");
+            Add | Record => {
+                if self.profile().rows.len() >= MAX_ROWS {
+                    self.warning = Some("方案最多 64 项");
                     return;
                 }
-                self.running = None;
-                self.capture = Some(c);
-                self.worker.send(Command::Capture(c));
-            }
-            Hold(hold) => {
-                if self.profile().hold != hold {
-                    self.change(|p| p.hold = hold)
+                if b == Record {
+                    self.draft = Some(Draft::default());
+                    self.pending = None;
+                    self.sync();
+                    self.capture(Capture::Record)
+                } else {
+                    self.capture(Capture::Add)
                 }
             }
-            Order(sim) => {
-                if self.profile().simultaneous == sim {
-                    return;
-                }
-                if sim && self.profile().has_macro() {
-                    self.warn("含录制宏时仅支持依次执行");
-                    return;
-                }
-                self.change(|p| p.simultaneous = sim)
+            Bind => self.capture(Capture::Trigger),
+            Replace(i) => {
+                self.replacing = Some(i);
+                self.capture(Capture::Add)
             }
-            Edit => self.edit = Some(String::new()),
+            DeleteEvent(i) => self.draft.as_mut().unwrap().delete(i),
+            Finish => {
+                self.pending = None;
+                self.worker.send(Command::Finish)
+            }
             Accept => {
-                if let Some(v) = self.edit.take() {
+                if let Some((target, v)) = self.edit.take() {
                     if let Ok(ms) = v.parse::<u32>()
-                        && (1..=MAX_MS).contains(&ms)
+                        && ms <= MAX_MS
+                        && (ms > 0 || target.is_some())
                     {
-                        self.interval(ms)
+                        if let Some(i) = target {
+                            self.draft.as_mut().unwrap().events[i].ms = ms
+                        } else {
+                            self.change(|p| p.interval = ms);
+                        }
                     } else {
-                        self.warn("间隔范围为 1–60000 ms")
+                        self.warning = Some("间隔超出范围");
+                        self.sync()
                     }
+                } else if self.capture == Some(Capture::Record) {
+                    self.pending = Some(Accept);
+                    self.worker.send(Command::Finish)
+                } else if self.draft.is_some() {
+                    self.commit()
                 }
             }
-            Adjust(d) => self.interval(
-                self.profile()
-                    .interval
-                    .saturating_add_signed(d)
-                    .clamp(1, MAX_MS),
-            ),
-            Check(i) => self.change(|p| p.rows[i].enabled = !p.rows[i].enabled),
-            Shift(i, d) => {
-                let target = i.saturating_add_signed(d as isize);
-                self.change(|p| p.rows.swap(i, target));
-                self.page = target / PAGE;
+            Hold(v) => {
+                self.change(|p| p.hold = v);
             }
-            Remove(i) => self.change(|p| {
-                p.rows.remove(i);
-            }),
-            Page(i) => self.page = i,
-            Detail(i, j) => self.detail = Some((i, j)),
-            Back => self.detail = None,
+            Order(v) => {
+                self.change(|p| p.simultaneous = v);
+            }
+            Interval(i) => {
+                self.edit = Some((i, String::new()));
+                self.sync()
+            }
+            Check(i) => {
+                self.change(|p| p.rows[i].enabled = !p.rows[i].enabled);
+            }
+            Shift(i, d) => {
+                let j = i.saturating_add_signed(d as isize);
+                self.change(|p| p.rows.swap(i, j));
+                self.page = j / PAGE
+            }
+            Remove(i) => {
+                self.change(|p| {
+                    p.rows.remove(i);
+                });
+            }
+            Page(i) => {
+                if let Some(d) = &mut self.draft {
+                    d.page = i
+                } else {
+                    self.page = i
+                }
+            }
+            Detail(i) => {
+                let r = &self.profile().rows[i];
+                if let Action::Macro(es) = &r.action {
+                    self.draft = Some(Draft {
+                        row: Some(i),
+                        events: es.clone(),
+                        binding: r.binding,
+                        page: 0,
+                    });
+                    self.sync()
+                }
+            }
             Dismiss => {}
         }
     }
@@ -281,7 +402,7 @@ impl App {
         if self.capture.is_some() {
             return;
         }
-        if let Some(s) = self.edit.as_mut() {
+        if let Some((_, s)) = &mut self.edit {
             match k {
                 8 => {
                     s.pop();
@@ -294,8 +415,11 @@ impl App {
             return;
         }
         match k {
-            27 if self.detail.is_some() => self.click(Button::Back),
-            27 => self.click(Button::Stop),
+            27 => self.click(if self.draft.is_some() {
+                Button::Cancel
+            } else {
+                Button::Stop
+            }),
             9 if !self.buttons.is_empty() => {
                 let n = self.buttons.len();
                 self.focus = Some(self.focus.map_or(if shift { n - 1 } else { 0 }, |i| {
@@ -311,5 +435,46 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paired_edits_keep_delays_and_reject_overlapping_keys() {
+        let mut d = Draft {
+            events: vec![
+                Event {
+                    key: 65,
+                    down: true,
+                    ms: 0,
+                },
+                Event {
+                    key: 66,
+                    down: true,
+                    ms: 30,
+                },
+                Event {
+                    key: 66,
+                    down: false,
+                    ms: 21,
+                },
+                Event {
+                    key: 65,
+                    down: false,
+                    ms: 50,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!d.replace(2, 65));
+        assert!(!d.replace(0, 66));
+        assert!(d.replace(2, 67));
+        assert_eq!(d.events[1].key, 67);
+        assert_eq!(d.events[2].ms, 21);
+        d.delete(1);
+        assert_eq!(d.events.len(), 2);
+        assert_eq!(d.events[1].key, 65);
     }
 }

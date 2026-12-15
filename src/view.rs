@@ -9,14 +9,14 @@ use windows_sys::{
     core::w,
 };
 
-pub const WIDTH: i32 = 408;
-pub const HEIGHT: i32 = 262;
-const BG: u32 = 0xf3f5f8;
+pub const WIDTH: i32 = 520;
+pub const HEIGHT: i32 = 386;
+const BG: u32 = 0xf3f5fb;
 const WHITE: u32 = 0xffffff;
 const TEXT: u32 = 0x18263e;
 const SUB: u32 = 0x596b86;
 const LINE: u32 = 0xdce4ef;
-const BLUE: u32 = 0x2560d9;
+const BLUE: u32 = 0x4462ec;
 const LIGHT: u32 = 0xeaf1ff;
 const GREEN: u32 = 0x0d866a;
 const RED: u32 = 0xc43646;
@@ -119,207 +119,318 @@ impl Canvas {
         }
     }
 
+    fn poly(&self, points: &[(i32, i32)], fill: u32) {
+        let pts: Vec<_> = points
+            .iter()
+            .map(|&(x, y)| POINT {
+                x: self.px(x),
+                y: self.px(y),
+            })
+            .collect();
+        unsafe {
+            SetDCBrushColor(self.dc, rgb(fill));
+            SetDCPenColor(self.dc, rgb(fill));
+            Polygon(self.dc, pts.as_ptr(), pts.len() as i32);
+        }
+    }
     fn header(&mut self, a: &App) {
-        self.left([14, 7, 40, 30], "方案", 1, SUB);
-        for (i, s) in ["1", "2", "3", "4"].into_iter().enumerate() {
-            let r = [54 + i as i32 * 34, 8, 28, 28];
-            if i == a.selected {
-                self.block(r, BLUE, 7)
+        self.block([0, 0, 520, 60], WHITE, 0);
+        self.block([20, 13, 34, 34], BLUE, 10);
+        for (i, h) in [10, 20, 14].into_iter().enumerate() {
+            self.block([28 + i as i32 * 7, 30 - h / 2, 4, h], WHITE, 2)
+        }
+        self.left([65, 9, 170, 42], "老情按键", 3, TEXT);
+        self.block([419, 18, 24, 24], TEXT, 12);
+        self.poly(
+            &[
+                (424, 23),
+                (428, 25),
+                (434, 25),
+                (438, 23),
+                (438, 27),
+                (439, 30),
+                (438, 33),
+                (436, 35),
+                (433, 36),
+                (434, 42),
+                (428, 42),
+                (429, 36),
+                (425, 35),
+                (423, 32),
+                (423, 29),
+                (424, 27),
+            ],
+            WHITE,
+        );
+        self.poly(
+            &[(429, 39), (425, 38), (423, 35), (426, 37), (430, 37)],
+            WHITE,
+        );
+        self.hit([409, 10, 43, 40], Button::Link(false));
+        self.block([455, 20, 1, 20], LINE, 0);
+        self.poly(
+            &[
+                (480, 17),
+                (484, 25),
+                (493, 26),
+                (486, 33),
+                (488, 42),
+                (480, 38),
+                (472, 42),
+                (474, 33),
+                (467, 26),
+                (476, 25),
+            ],
+            0xf4af24,
+        );
+        self.hit([460, 10, 43, 40], Button::Link(true));
+        for (i, s) in ["方案 1", "方案 2", "方案 3", "方案 4"].iter().enumerate() {
+            let r = [18 + i as i32 * 78, 73, 72, 34];
+            let on = a.s.selected == i;
+            if on {
+                self.block(r, BLUE, 10)
             }
-            self.mid(r, s, 2, if i == a.selected { WHITE } else { SUB });
+            self.mid(r, s, 2, if on { WHITE } else { SUB });
             self.hit(r, Button::Select(i));
         }
-        let (state, color) = match (a.enabled, a.running) {
-            (false, _) => ("已关闭", SUB),
-            (true, Some(_)) => ("运行中", GREEN),
-            _ => ("待机", TEXT),
-        };
-        self.mid([220, 7, 60, 30], state, 1, color);
-        self.block([283, 12, 36, 20], if a.enabled { BLUE } else { MUTED }, 10);
-        self.block([if a.enabled { 301 } else { 285 }, 14, 16, 16], WHITE, 8);
-        self.hit([218, 5, 109, 34], Button::Enable);
-        self.block([336, 8, 58, 28], 0xffeff1, 6);
-        self.mid([336, 8, 58, 28], "停止", 1, RED);
-        self.hit([336, 8, 58, 28], Button::Stop);
-        self.block([0, 43, WIDTH, 1], LINE, 0);
-    }
-
-    fn actions(&mut self, a: &App) {
-        let p = a.profile();
-        let add = [14, 55, 91, 29];
-        self.block(add, LIGHT, 6);
-        self.mid(add, "＋ 按键", 2, BLUE);
-        self.hit(add, Button::Capture(Capture::Add));
-        let record = [113, 55, 85, 29];
-        self.block(record, BG, 6);
-        self.block([132, 66, 7, 7], RED, 4);
-        self.mid([141, 55, 42, 29], "录制", 1, TEXT);
-        self.hit(record, Button::Capture(Capture::Record));
-        let pages = p.rows.len().div_ceil(PAGE);
-        let height = if pages > 1 { 27 } else { 32 };
-        if p.rows.is_empty() {
-            self.mid([14, 92, 184, 148], "暂无按键", 1, MUTED)
-        }
-        for (i, row) in p.rows.iter().enumerate().skip(a.page * PAGE).take(PAGE) {
-            let y = 90 + (i % PAGE) as i32 * height;
-            let check = [16, y + (height - 16) / 2, 16, 16];
-            if row.enabled {
-                self.block(check, BLUE, 4);
-                self.mid(check, "✓", 2, WHITE);
+        self.mid(
+            [380, 72, 65, 36],
+            if !a.enabled {
+                "已停止"
+            } else if a.running != 0 {
+                "执行中"
             } else {
-                self.panel(check, WHITE, MUTED, 4)
-            }
-            self.hit([10, y, 29, height], Button::Check(i));
-            let name = [41, y, 84, height];
-            let (text, color, button) = match &row.action {
-                Action::Tap(k) => (label(*k), TEXT, Button::Check(i)),
-                Action::Macro(e) => (format!("宏 · {} 步 ›", e.len()), BLUE, Button::Detail(i, 0)),
-            };
-            self.left(name, &text, 1, if row.enabled { color } else { MUTED });
-            self.hit(name, button);
-            for (x, s, b, show) in [
-                (127, "↑", Button::Shift(i, -1), i > 0),
-                (152, "↓", Button::Shift(i, 1), i + 1 < p.rows.len()),
-                (177, "×", Button::Remove(i), true),
-            ] {
-                if show {
-                    let r = [x, y, 24, height];
-                    self.mid(r, s, 3, SUB);
-                    self.hit(r, b);
-                }
-            }
-        }
-        if pages > 1 {
-            self.mid(
-                [74, 226, 64, 26],
-                &format!("{} / {}", a.page + 1, pages),
-                0,
-                SUB,
-            );
-            if a.page > 0 {
-                self.plain([27, 226, 42, 26], "‹", Button::Page(a.page - 1))
-            }
-            if a.page + 1 < pages {
-                self.plain([143, 226, 42, 26], "›", Button::Page(a.page + 1))
-            }
-        }
+                "已启用"
+            },
+            1,
+            if a.enabled { BLUE } else { SUB },
+        );
+        let t = a.position();
+        let channel = |a: f32, b: f32| (a + (b - a) * t) as u32;
+        self.block(
+            [453, 77, 47, 26],
+            (channel(181., 68.) << 16) | (channel(191., 98.) << 8) | channel(207., 236.),
+            13,
+        );
+        self.block([456 + (21. * t).round() as i32, 80, 20, 20], WHITE, 10);
+        self.hit([380, 70, 124, 40], Button::Enable);
     }
     fn plain(&mut self, r: Rect, s: &str, b: Button) {
-        self.mid(r, s, 3, SUB);
-        self.hit(r, b);
+        self.mid(r, s, 1, SUB);
+        self.hit(r, b)
+    }
+    fn pager(&mut self, x: i32, y: i32, i: usize, count: usize) {
+        let n = count.div_ceil(PAGE);
+        if n <= 1 {
+            return;
+        }
+        if i > 0 {
+            self.plain([x, y, 30, 28], "‹", Button::Page(i - 1))
+        }
+        self.mid([x + 30, y, 58, 28], &format!("{} / {}", i + 1, n), 0, SUB);
+        if i + 1 < n {
+            self.plain([x + 88, y, 30, 28], "›", Button::Page(i + 1))
+        }
+    }
+    fn actions(&mut self, a: &App) {
+        self.block([18, 120, 247, 248], WHITE, 16);
+        self.block([32, 134, 105, 34], LIGHT, 9);
+        self.mid([32, 134, 105, 34], "＋ 添加按键", 2, BLUE);
+        self.hit([32, 134, 105, 34], Button::Add);
+        self.block([146, 134, 105, 34], 0xffeff2, 9);
+        self.block([169, 147, 8, 8], RED, 4);
+        self.mid([178, 134, 60, 34], "录制宏", 2, RED);
+        self.hit([146, 134, 105, 34], Button::Record);
+        let p = a.profile();
+        if p.rows.is_empty() {
+            self.panel([115, 227, 54, 36], LIGHT, 0xcad6ff, 8);
+            for j in 0..2 {
+                for k in 0..5 {
+                    self.block([123 + k * 8, 235 + j * 7, 5, 4], 0x879eea, 1)
+                }
+            }
+            self.block([131, 250, 21, 4], 0x879eea, 2);
+            self.mid([32, 271, 219, 26], "暂无按键", 1, MUTED);
+        }
+        let h = if p.rows.len() > PAGE { 32 } else { 36 };
+        for (i, r) in p.rows.iter().enumerate().skip(a.page * PAGE).take(PAGE) {
+            let y = 175 + (i % PAGE) as i32 * h;
+            let check = [34, y + h / 2 - 9, 18, 18];
+            if r.enabled {
+                self.block(check, BLUE, 5);
+                self.mid(check, "✓", 2, WHITE)
+            } else {
+                self.panel(check, WHITE, MUTED, 5)
+            }
+            self.hit([26, y, 32, h], Button::Check(i));
+            let (name, b) = match r.action {
+                Action::Tap(k) => (label(k), Button::Check(i)),
+                Action::Macro(_) => (
+                    format!(
+                        "宏 · {}",
+                        r.binding.map(shortcut).unwrap_or("待绑定".into())
+                    ),
+                    Button::Detail(i),
+                ),
+            };
+            let rect = [62, y, 100, h];
+            self.left(
+                rect,
+                &name,
+                2,
+                if a.running & (1 << i) != 0 {
+                    GREEN
+                } else if r.enabled {
+                    TEXT
+                } else {
+                    MUTED
+                },
+            );
+            self.hit(rect, b);
+            if i > 0 {
+                self.plain([164, y, 29, h], "↑", Button::Shift(i, -1))
+            }
+            if i + 1 < p.rows.len() {
+                self.plain([193, y, 29, h], "↓", Button::Shift(i, 1))
+            }
+            self.plain([222, y, 30, h], "×", Button::Remove(i));
+        }
+        self.pager(82, 336, a.page, p.rows.len())
     }
     fn parameters(&mut self, a: &App) {
         let p = a.profile();
-        self.block([211, 56, 1, 190], LINE, 0);
-        for (y, title, h, cap) in [
-            (55, "触发", p.trigger, Capture::Trigger),
-            (88, "暂停", a.s.pause, Capture::Pause),
-            (121, "切换", a.s.order, Capture::Order),
-        ] {
-            self.left([226, y, 42, 27], title, 1, SUB);
-            let r = [269, y, 125, 27];
-            self.block(r, BG, 6);
-            let name = shortcut(h);
-            self.mid(
-                [272, y, 119, 27],
-                &name,
-                if name.len() > 12 { 0 } else { 1 },
-                BLUE,
-            );
-            self.hit(r, Button::Capture(cap));
+        self.block([279, 120, 223, 248], WHITE, 16);
+        for (y, t) in [(134, "按键模式"), (210, "执行方式"), (286, "按键间隔")] {
+            self.left([295, y, 190, 23], t, 1, SUB)
         }
-        self.left([226, 154, 42, 27], "间隔", 1, SUB);
-        self.block([269, 154, 125, 27], BG, 6);
-        self.plain([269, 154, 25, 27], "−", Button::Adjust(-1));
-        let r = [294, 154, 75, 27];
-        self.mid(r, &format!("{} ms", p.interval), 1, TEXT);
-        self.hit(r, Button::Edit);
-        self.plain([369, 154, 25, 27], "＋", Button::Adjust(1));
         self.segment(
-            [225, 187, 170, 30],
-            [("开关", Button::Hold(false)), ("长按", Button::Hold(true))],
+            [295, 164, 191, 37],
+            [
+                ("开关模式", Button::Hold(false)),
+                ("长按模式", Button::Hold(true)),
+            ],
             p.hold,
         );
         self.segment(
-            [225, 221, 170, 30],
+            [295, 240, 191, 37],
             [
-                ("依次", Button::Order(false)),
-                ("同时", Button::Order(true)),
+                ("顺序执行", Button::Order(false)),
+                ("同时执行", Button::Order(true)),
             ],
             p.simultaneous,
         );
+        let r = [295, 315, 191, 37];
+        self.block(r, BG, 9);
+        self.left([310, 315, 119, 37], &p.interval.to_string(), 2, TEXT);
+        self.mid([440, 315, 42, 37], "ms", 1, SUB);
+        self.hit(r, Button::Interval(None))
     }
     fn overlay(&mut self, a: &App) {
-        if let Some(c) = a.capture {
-            let title = match c {
-                Capture::Record => "录制中",
-                Capture::Add => "按下键盘或鼠标键",
-                Capture::Trigger => "按下触发键",
-                Capture::Pause => "按下暂停键",
-                Capture::Order => "按下切换键",
-            };
+        self.block([0, 0, WIDTH, HEIGHT], WHITE, 0);
+        if let Some((target, v)) = &a.edit {
             self.mid(
-                [10, 85, 388, 40],
-                title,
-                3,
-                if c == Capture::Record { RED } else { TEXT },
-            );
-            self.mid(
-                [10, 130, 388, 32],
-                if c == Capture::Record {
-                    "F12 保存    Esc 取消"
+                [0, 80, 520, 40],
+                if target.is_none() {
+                    "按键间隔 · 1–60000 ms"
                 } else {
-                    "15 秒后自动取消"
+                    "事件间隔 · 0–60000 ms"
                 },
-                1,
-                SUB,
-            );
-        } else if let Some(s) = &a.edit {
-            self.mid([10, 37, 388, 38], "间隔（1–60000 ms）", 1, SUB);
-            self.block([112, 87, 184, 42], LIGHT, 7);
-            self.mid([112, 87, 184, 42], &format!("{}▏", s), 3, BLUE);
-            self.btn([112, 158, 86, 32], "取消", Button::Cancel, false);
-            self.btn([210, 158, 86, 32], "确定", Button::Accept, true);
-        } else if let Some((i, page)) = a.detail
-            && let Some(Row {
-                action: Action::Macro(events),
-                ..
-            }) = a.profile().rows.get(i)
-        {
-            self.left(
-                [16, 6, 240, 34],
-                &format!("宏 · {} 步", events.len()),
                 2,
                 TEXT,
             );
-            self.btn([328, 7, 65, 29], "返回", Button::Back, false);
-            for (j, e) in events.iter().enumerate().skip(page * 6).take(6) {
-                let y = 44 + (j % 6) as i32 * 29;
-                self.block([16, y, 376, 1], LINE, 0);
-                self.left([17, y, 44, 29], &(j + 1).to_string(), 0, SUB);
-                self.left([63, y, 128, 29], &label(e.key), 1, TEXT);
+            self.block([144, 143, 232, 48], LIGHT, 10);
+            self.mid([144, 143, 232, 48], &format!("{}▏", v), 3, BLUE);
+            self.btn([144, 222, 110, 38], "取消", Button::Cancel, false);
+            self.btn([266, 222, 110, 38], "确定", Button::Accept, true);
+        } else if let Some(c) = a.capture
+            && c != Capture::Record
+        {
+            self.mid(
+                [0, 145, 520, 44],
+                if c == Capture::Trigger {
+                    "按下宏绑定键"
+                } else {
+                    "按下键盘或鼠标键"
+                },
+                3,
+                TEXT,
+            );
+            self.mid([0, 196, 520, 30], "15 秒后自动取消", 1, SUB);
+        } else if let Some(d) = &a.draft {
+            let live = a.capture == Some(Capture::Record);
+            self.left(
+                [21, 11, 180, 43],
+                if live {
+                    "●  正在录制"
+                } else {
+                    "编辑宏"
+                },
+                3,
+                if live { RED } else { TEXT },
+            );
+            if live {
+                self.block(PAD, LIGHT, 9);
+                self.mid(PAD, "鼠标左键录制区", 1, BLUE)
+            } else {
+                self.btn(
+                    [284, 15, 214, 35],
+                    &format!(
+                        "绑定按键    {}",
+                        d.binding.map(shortcut).unwrap_or("未绑定".into())
+                    ),
+                    Button::Bind,
+                    true,
+                )
+            }
+            self.block([20, 65, 480, 32], BG, 7);
+            for (x, t) in [
+                (30, "序号"),
+                (98, "按键"),
+                (236, "操作"),
+                (328, "间隔 (ms)"),
+            ] {
+                self.left([x, 65, 100, 32], t, 0, SUB)
+            }
+            for (i, e) in d.events.iter().enumerate().skip(d.page * PAGE).take(PAGE) {
+                let y = 102 + (i % PAGE) as i32 * 39;
+                self.left([30, y, 48, 34], &(i + 1).to_string(), 1, SUB);
                 self.left(
-                    [198, y, 61, 29],
+                    [236, y, 70, 34],
                     if e.down { "按下" } else { "松开" },
                     1,
-                    if e.down { BLUE } else { SUB },
+                    if e.down { GREEN } else { SUB },
                 );
-                self.left([277, y, 108, 29], &format!("+ {} ms", e.ms), 1, SUB);
+                for (x, w, t, b) in [
+                    (87, 126, label(e.key), Button::Replace(i)),
+                    (317, 108, e.ms.to_string(), Button::Interval(Some(i))),
+                ] {
+                    let r = [x, y + 2, w, 30];
+                    {
+                        self.block(r, BG, 7);
+                        self.hit(r, b)
+                    }
+                    self.left([x + 11, y, w - 16, 34], &t, 1, TEXT)
+                }
+                self.plain([445, y, 44, 34], "×", Button::DeleteEvent(i));
             }
-            if page > 0 {
-                self.plain([95, 221, 45, 32], "‹", Button::Detail(i, page - 1))
+            if !live {
+                self.pager(200, 297, d.page, d.events.len())
             }
-            if (page + 1) * 6 < events.len() {
-                self.plain([268, 221, 45, 32], "›", Button::Detail(i, page + 1))
+            if d.events.is_empty() {
+                self.mid([0, 172, 520, 34], "按下键盘或鼠标键", 1, SUB)
             }
-            self.mid(
-                [143, 221, 122, 32],
-                &format!("{} / {}", page + 1, events.len().div_ceil(6)),
-                1,
-                SUB,
-            );
+            if live {
+                self.btn([20, 330, 125, 38], "结束录制", Button::Finish, false)
+            }
+            self.btn([284, 330, 100, 38], "取消", Button::Cancel, false);
+            self.btn([396, 330, 102, 38], "确定", Button::Accept, true);
         }
     }
+}
+const PAD: Rect = [313, 14, 185, 36];
+pub fn in_pad(x: i32, y: i32) -> bool {
+    let [l, t, w, h] = PAD;
+    x >= l && x < l + w && y >= t && y < t + h
 }
 pub fn paint(hwnd: HWND, app: &mut App) {
     unsafe {
@@ -327,14 +438,40 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         let screen = BeginPaint(hwnd, &mut ps);
         let dc = CreateCompatibleDC(screen);
         let (width, height) = (scale(WIDTH, app.dpi), scale(HEIGHT, app.dpi));
-        let bitmap = CreateCompatibleBitmap(screen, width, height);
+        let z = if app.dpi < 144 { 2 } else { 1 };
+        let mut bits = std::ptr::null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width * z,
+                biHeight: -height * z,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bitmap = CreateDIBSection(
+            screen,
+            &info,
+            DIB_RGB_COLORS,
+            &mut bits,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bitmap.is_null() || dc.is_null() {
+            DeleteDC(dc);
+            DeleteObject(bitmap);
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let old = SelectObject(dc, bitmap);
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetBkMode(dc, TRANSPARENT as i32);
-        let fonts = [(12, 400), (14, 400), (14, 600), (17, 600)].map(|(size, weight)| {
+        let fonts = [(12, 400), (14, 400), (14, 600), (19, 700)].map(|(size, weight)| {
             CreateFontW(
-                -scale(size, app.dpi),
+                -scale(size, app.dpi * z),
                 0,
                 0,
                 0,
@@ -345,31 +482,31 @@ pub fn paint(hwnd: HWND, app: &mut App) {
                 DEFAULT_CHARSET as u32,
                 0,
                 0,
-                CLEARTYPE_QUALITY as u32,
+                ANTIALIASED_QUALITY as u32,
                 0,
                 w!("Microsoft YaHei UI"),
             )
         });
         let mut c = Canvas {
             dc,
-            dpi: app.dpi,
+            dpi: app.dpi * z,
             fonts,
             buttons: std::mem::take(&mut app.buttons),
         };
         c.buttons.clear();
-        c.block([0, 0, WIDTH, HEIGHT], WHITE, 0);
-        if app.capture.is_some() || app.edit.is_some() || app.detail.is_some() {
+        c.block([0, 0, WIDTH, HEIGHT], BG, 0);
+        if app.capture.is_some() || app.edit.is_some() || app.draft.is_some() {
             c.overlay(app)
         } else {
             c.header(app);
             c.actions(app);
             c.parameters(app);
-            if let Some(msg) = app.warning {
-                c.block([1, 1, WIDTH - 2, 41], 0xffeff1, 0);
-                c.left([12, 2, 352, 40], msg, 1, RED);
-                c.buttons.retain(|(_, r)| r[1] > 43);
-                c.plain([363, 4, 40, 34], "×", Button::Dismiss);
-            }
+        }
+        if let Some(msg) = app.warning {
+            c.block([1, 1, WIDTH - 2, 41], 0xffeff1, 0);
+            c.left([12, 2, 352, 40], msg, 1, RED);
+            c.buttons.retain(|(_, r)| r[1] > 43);
+            c.plain([474, 4, 40, 34], "×", Button::Dismiss);
         }
         if let Some(i) = app.focus
             && let Some((_, r)) = c.buttons.get(i)
@@ -377,6 +514,23 @@ pub fn paint(hwnd: HWND, app: &mut App) {
             DrawFocusRect(dc, &c.rect(*r));
         }
         app.buttons = c.buttons;
+        if z == 2 {
+            GdiFlush();
+            // Reduce each 2x2 block in-place on a top-down 32-bit DIB.
+            let stride = width as usize * 2;
+            let px =
+                std::slice::from_raw_parts_mut(bits.cast::<u32>(), stride * height as usize * 2);
+            for y in 0..height as usize {
+                for x in 0..width as usize {
+                    let i = y * 2 * stride + x * 2;
+                    let avg = |a, b| (a & b) + (((a ^ b) & 0xfefefefeu32) >> 1);
+                    px[y * stride + x] = avg(
+                        avg(px[i], px[i + 1]),
+                        avg(px[i + stride], px[i + stride + 1]),
+                    );
+                }
+            }
+        }
         BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
         DeleteObject(bitmap);

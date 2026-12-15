@@ -8,8 +8,6 @@ use windows_sys::Win32::{
 pub enum Capture {
     Add,
     Trigger,
-    Pause,
-    Order,
     Record,
 }
 
@@ -17,19 +15,14 @@ pub enum Signal {
     Trigger(usize, usize),
     Release(Key, u8),
     Emergency,
-    Stop,
-    Order,
     Cancel,
     Captured(Capture, Hotkey),
     Record(Key, bool, u32),
-    Finish(u32),
 }
 
 struct Router {
     window: usize,
-    bindings: [Option<Hotkey>; 4],
-    pause: Option<Hotkey>,
-    order: Option<Hotkey>,
+    bindings: [Option<Hotkey>; MAX_ROWS],
     capture: Option<Capture>,
     physical: [bool; 256],
     suppressed: [bool; 256],
@@ -40,9 +33,7 @@ impl Default for Router {
     fn default() -> Self {
         Self {
             window: 0,
-            bindings: [None; 4],
-            pause: None,
-            order: None,
+            bindings: [None; MAX_ROWS],
             capture: None,
             physical: [false; 256],
             suppressed: [false; 256],
@@ -85,15 +76,13 @@ impl Router {
             self.suppressed[i] = down;
             let signal = match mode {
                 Capture::Record if k == ESC && down => Signal::Cancel,
-                Capture::Record if k == F12 && down => Signal::Finish(time),
+
                 Capture::Record => {
                     self.pending.push_back(Signal::Record(k, down, time));
                     return true;
                 }
                 Capture::Add if down => Signal::Captured(mode, Hotkey { key: k, mods: 0 }),
-                Capture::Trigger | Capture::Pause | Capture::Order
-                    if (modifier(k) == 0 && down) || (modifier(k) != 0 && !down) =>
-                {
+                Capture::Trigger if (modifier(k) == 0 && down) || (modifier(k) != 0 && !down) => {
                     Signal::Captured(
                         mode,
                         Hotkey {
@@ -111,11 +100,7 @@ impl Router {
         if !down || foreground == self.window || foreground == 0 || mouse(k) && !inside {
             return prior;
         }
-        if self.pause.is_some_and(|h| h.hits(k, mods)) {
-            self.pending.push_back(Signal::Stop);
-        } else if self.order.is_some_and(|h| h.hits(k, mods)) {
-            self.pending.push_back(Signal::Order);
-        } else if let Some(slot) = self
+        if let Some(slot) = self
             .bindings
             .iter()
             .position(|h| h.is_some_and(|h| h.hits(k, mods)))
@@ -141,6 +126,21 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
     let fg = unsafe { GetForegroundWindow() } as usize;
     let inside =
         pt.is_none_or(|pt| unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) } as usize == fg);
+    // Leave the recorder toolbar and editor clickable. Left clicks are recorded in the pad.
+    if k == 1
+        && down
+        && inside
+        && ROUTER.with_borrow(|r| r.capture == Some(Capture::Record) && r.window == fg)
+    {
+        let mut point = pt.unwrap();
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::ScreenToClient(fg as HWND, &mut point);
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(fg as HWND).max(1) as i32;
+            if !crate::view::in_pad(point.x * 96 / dpi, point.y * 96 / dpi) {
+                return false;
+            }
+        }
+    }
     ROUTER.with_borrow_mut(|r| r.route(k, down, time, fg, inside))
 }
 
@@ -205,13 +205,16 @@ impl Hooks {
         enabled: bool,
         capture: Option<Capture>,
     ) -> bool {
-        let active = enabled && s.profiles.iter().any(Profile::ready);
-        let keys = active || capture.is_some();
-        let pointer_needed = capture.is_some()
-            || active
-                && (mouse(s.pause.key)
-                    || mouse(s.order.key)
-                    || s.profiles.iter().any(|p| p.ready() && mouse(p.trigger.key)));
+        let p = &s.profiles[s.selected];
+        let bindings: [Option<Hotkey>; MAX_ROWS] = std::array::from_fn(|i| {
+            if enabled && capture.is_none() {
+                p.rows.get(i).filter(|r| r.enabled).and_then(Row::hotkey)
+            } else {
+                None
+            }
+        });
+        let keys = capture.is_some() || bindings.iter().any(Option::is_some);
+        let pointer_needed = capture.is_some() || bindings.iter().flatten().any(|h| mouse(h.key));
         if !keys || !pointer_needed {
             ROUTER.with_borrow_mut(|r| {
                 if !keys {
@@ -227,12 +230,7 @@ impl Hooks {
         }
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
-            r.bindings = std::array::from_fn(|i| {
-                let p = &s.profiles[i];
-                (active && p.ready()).then_some(p.trigger)
-            });
-            r.pause = active.then_some(s.pause);
-            r.order = active.then_some(s.order);
+            r.bindings = bindings;
             r.capture = capture;
         });
         unsafe {
@@ -332,5 +330,40 @@ mod tests {
         assert!(!r.route(65, true, 1, 2, true));
         assert!(matches!(r.pending.pop_front(), Some(Signal::Cancel)));
         assert_eq!(r.pending.len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::*;
+    #[test]
+    fn f12_is_an_ordinary_recorded_key() {
+        let mut r = Router {
+            window: 1,
+            capture: Some(Capture::Record),
+            ..Default::default()
+        };
+        assert!(r.route(F12, true, 50, 1, true));
+        assert!(matches!(
+            r.pending.pop_front(),
+            Some(Signal::Record(F12, true, 50))
+        ));
+        assert!(r.route(F12, false, 100, 1, true));
+        assert!(matches!(
+            r.pending.pop_back(),
+            Some(Signal::Record(F12, false, 100))
+        ));
+    }
+    #[test]
+    fn no_reserved_function_keys() {
+        let mut r = Router {
+            window: 1,
+            ..Default::default()
+        };
+        for k in [113, 117, 118, 119, 120, 121, 123] {
+            assert!(!r.route(k, true, 0, 2, true));
+            assert!(!r.route(k, false, 0, 2, true));
+        }
+        assert!(r.pending.is_empty());
     }
 }

@@ -22,7 +22,28 @@ pub fn load() -> io::Result<Settings> {
     if file.metadata()?.len() > 16 * 1024 * 1024 {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let s: Settings = serde_json::from_slice(&fs::read(file)?)?;
+    let bytes = fs::read(file)?;
+    let mut s: Settings = serde_json::from_slice(&bytes)?;
+    // Earlier versions populated every empty slot with a 50 ms default.
+    if bytes.windows(9).any(|w| w == b"\"trigger\"") {
+        for p in &mut s.profiles {
+            if p.rows.is_empty() && p.interval == 50 {
+                p.interval = 5
+            }
+            let mut seen = Vec::new();
+            for row in &mut p.rows {
+                if row.enabled
+                    && let Some(h) = row.hotkey()
+                {
+                    if seen.contains(&h) {
+                        row.enabled = false
+                    } else {
+                        seen.push(h)
+                    }
+                }
+            }
+        }
+    }
     s.validate().map_err(|_| io::ErrorKind::InvalidData)?;
     Ok(s)
 }

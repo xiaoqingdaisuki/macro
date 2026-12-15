@@ -20,13 +20,13 @@ pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
     Apply(Arc<Settings>, bool),
     Capture(Capture),
-    Stop,
+    Finish,
     Quit,
 }
 pub enum Notice {
     Disarmed,
-    Order,
-    Running(usize),
+    Progress(Event),
+    Running(u64),
     Idle(Option<&'static str>),
     Captured(Capture, Hotkey),
     Recorded(Vec<Event>),
@@ -165,7 +165,7 @@ struct Step {
     mouse_down: bool,
 }
 struct Playback {
-    slot: usize,
+    mask: u64,
     target: usize,
     steps: Vec<Step>,
     cursor: usize,
@@ -173,8 +173,21 @@ struct Playback {
     held: Vec<Key>,
 }
 impl Playback {
-    fn new(slot: usize, target: usize, p: &Profile) -> Self {
-        let steps = compile(p)
+    fn new(mask: u64, target: usize, p: &Profile) -> Self {
+        let mut group = Profile {
+            rows: Vec::new(),
+            hold: p.hold,
+            interval: p.interval,
+            simultaneous: p.simultaneous,
+        };
+        group.rows.extend(
+            p.rows
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask & (1 << i) != 0)
+                .map(|(_, r)| r.clone()),
+        );
+        let steps = compile(&group)
             .into_iter()
             .map(|batch| {
                 let native = batch.edges.iter().map(|&(k, d)| input(k, d)).collect();
@@ -187,7 +200,7 @@ impl Playback {
             })
             .collect();
         Self {
-            slot,
+            mask,
             target,
             steps,
             cursor: 0,
@@ -197,7 +210,11 @@ impl Playback {
     }
     fn advance(&mut self) -> bool {
         let step = &self.steps[self.cursor];
-        let n = submit(&step.native);
+        let n = if step.native.is_empty() {
+            0
+        } else {
+            submit(&step.native)
+        };
         for &(k, down) in &step.batch.edges[..n] {
             if down {
                 self.held.push(k)
@@ -289,6 +306,16 @@ impl Engine {
         }
     }
     fn apply(&mut self, cmd: Command) {
+        if matches!(cmd, Command::Finish) {
+            if self.capture == Some(Capture::Record) {
+                let events =
+                    std::mem::take(&mut self.recorder).finish(unsafe { GetMessageTime() } as u32);
+                self.capture = None;
+                self.notify(Notice::Recorded(events));
+                self.configure();
+            }
+            return;
+        }
         self.reset();
         match cmd {
             Command::Apply(s, enabled) => {
@@ -300,35 +327,71 @@ impl Engine {
                 self.expires = Instant::now()
                     + Duration::from_secs(if mode == Capture::Record { 60 } else { 15 });
             }
-            Command::Stop => {
-                self.notify(Notice::Idle(None));
-            }
-            Command::Quit => return,
+            Command::Quit | Command::Finish => return,
         }
         self.configure();
+    }
+    fn activate(&mut self, mask: u64, target: usize) {
+        if mask == 0 {
+            self.stop(None);
+            return;
+        }
+        self.play = None;
+        self.play = Some(Playback::new(
+            mask,
+            target,
+            &self.settings.profiles[self.settings.selected],
+        ));
+        self.notify(Notice::Running(mask));
     }
     fn signal(&mut self, signal: Signal) {
         match signal {
             Signal::Trigger(slot, target) if self.enabled && self.capture.is_none() => {
-                let p = &self.settings.profiles[slot];
-                if !p.ready() {
+                let p = &self.settings.profiles[self.settings.selected];
+                let Some(row) = p
+                    .rows
+                    .get(slot)
+                    .filter(|r| r.enabled && r.hotkey().is_some())
+                else {
+                    return;
+                };
+                let bit = 1u64 << slot;
+                let mut mask = self
+                    .play
+                    .as_ref()
+                    .filter(|r| r.target == target)
+                    .map_or(0, |r| r.mask);
+                if mask & bit != 0 {
+                    if !p.hold {
+                        self.activate(mask ^ bit, target)
+                    }
                     return;
                 }
-                if self.play.as_ref().is_some_and(|r| r.slot == slot) {
-                    if !p.hold {
-                        self.stop(None)
-                    }
-                } else {
-                    self.play = None;
-                    self.play = Some(Playback::new(slot, target, p));
-                    self.notify(Notice::Running(slot));
+                if matches!(row.action, Action::Macro(_))
+                    || p.rows
+                        .iter()
+                        .enumerate()
+                        .any(|(i, r)| mask & (1 << i) != 0 && matches!(r.action, Action::Macro(_)))
+                {
+                    mask = 0
                 }
+                self.activate(mask | bit, target);
             }
             Signal::Release(k, mods) => {
-                if let Some(r) = &self.play {
-                    let p = &self.settings.profiles[r.slot];
-                    if p.hold && (p.trigger.key == k || p.trigger.mods & mods != p.trigger.mods) {
-                        self.stop(None)
+                let p = &self.settings.profiles[self.settings.selected];
+                if p.hold
+                    && let Some(run) = &self.play
+                {
+                    let mut mask = run.mask;
+                    for (i, r) in p.rows.iter().enumerate() {
+                        if let Some(h) = r.hotkey()
+                            && (h.key == k || h.mods & mods != h.mods)
+                        {
+                            mask &= !(1u64 << i)
+                        }
+                    }
+                    if mask != run.mask {
+                        self.activate(mask, run.target)
                     }
                 }
             }
@@ -338,26 +401,19 @@ impl Engine {
                 self.configure();
                 self.notify(Notice::Disarmed);
             }
-            Signal::Stop | Signal::Cancel => self.stop(None),
-            Signal::Order => {
-                self.play = None;
-                self.notify(Notice::Order)
-            }
+            Signal::Cancel => self.stop(None),
             Signal::Captured(mode, h) if self.capture == Some(mode) => {
                 self.reset();
                 self.notify(Notice::Captured(mode, h));
                 self.configure();
             }
             Signal::Record(k, d, time) if self.capture == Some(Capture::Record) => {
+                let before = self.recorder.events.len();
                 if !self.recorder.push(k, d, time) {
-                    self.stop(Some("超过录制上限，录制已取消"))
+                    self.apply(Command::Finish)
+                } else if let Some(event) = self.recorder.events.get(before) {
+                    self.notify(Notice::Progress(*event))
                 }
-            }
-            Signal::Finish(time) if self.capture == Some(Capture::Record) => {
-                let events = std::mem::take(&mut self.recorder).finish(time);
-                self.capture = None;
-                self.notify(Notice::Recorded(events));
-                self.configure();
             }
             _ => {}
         }
@@ -384,7 +440,11 @@ impl Engine {
             && (Instant::now() >= self.expires
                 || unsafe { GetForegroundWindow() } as usize != self.window)
         {
-            self.stop(None);
+            if self.capture == Some(Capture::Record) && Instant::now() >= self.expires {
+                self.apply(Command::Finish)
+            } else {
+                self.stop(None)
+            }
         }
     }
 }
@@ -410,8 +470,8 @@ mod tests {
         e.enabled = true;
         let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
         p.hold = hold;
-        p.trigger.mods = 1;
         p.rows.push(Row {
+            binding: None,
             enabled: true,
             action: Action::Tap(65),
         });
@@ -422,32 +482,37 @@ mod tests {
         let mut e = engine(false);
         assert!(e.deadline().is_none());
         e.signal(Signal::Trigger(0, 1));
-        e.signal(Signal::Release(117, 0));
+        e.signal(Signal::Release(65, 0));
         assert!(e.play.is_some());
         e.signal(Signal::Trigger(0, 1));
         assert!(e.deadline().is_none());
     }
     #[test]
-    fn hold_stops_on_either_part_of_a_chord() {
-        let mut e = engine(true);
-        for (key, mods) in [(117, 1), (162, 0)] {
+    fn independent_keys() {
+        for hold in [true, false] {
+            let mut e = engine(hold);
+            let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
+            p.rows.push(Row {
+                binding: None,
+                enabled: true,
+                action: Action::Tap(66),
+            });
             e.signal(Signal::Trigger(0, 1));
-            e.signal(Signal::Release(65, 1));
-            assert!(e.play.is_some());
-            e.signal(Signal::Release(key, mods));
-            assert!(e.play.is_none());
+            assert_eq!(
+                e.play.as_ref().unwrap().steps[0].batch.edges,
+                [(65, true), (65, false)]
+            );
+            e.signal(Signal::Trigger(1, 1));
+            assert_eq!(e.play.as_ref().unwrap().mask, 3);
+            e.signal(if hold {
+                Signal::Release(65, 0)
+            } else {
+                Signal::Trigger(0, 1)
+            });
+            assert_eq!(e.play.as_ref().unwrap().mask, 2);
+            e.signal(Signal::Emergency);
+            assert!(!e.enabled && e.play.is_none());
         }
-    }
-    #[test]
-    fn order_and_emergency_stop() {
-        let mut e = engine(false);
-        e.signal(Signal::Trigger(0, 1));
-        e.signal(Signal::Order);
-        assert!(e.play.is_none());
-        e.signal(Signal::Trigger(0, 1));
-        e.signal(Signal::Emergency);
-        e.signal(Signal::Trigger(0, 1));
-        assert!(!e.enabled && e.play.is_none());
     }
     #[test]
     fn partial_batch_releases_only_accepted_inputs_in_reverse() {
@@ -455,14 +520,18 @@ mod tests {
         let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
         p.simultaneous = true;
         p.rows.push(Row {
+            binding: None,
             enabled: true,
             action: Action::Tap(6),
         });
         p.rows.push(Row {
+            binding: None,
             enabled: true,
             action: Action::Tap(66),
         });
         e.signal(Signal::Trigger(0, 1));
+        e.signal(Signal::Trigger(1, 1));
+        e.signal(Signal::Trigger(2, 1));
         NEXT_LIMIT.set(2);
         assert!(!e.play.as_mut().unwrap().advance());
         e.stop(None);
@@ -481,7 +550,9 @@ mod tests {
             for k in [1, 2, 4, 5, 6] {
                 let mut e = engine(false);
                 let s = Arc::make_mut(&mut e.settings);
-                s.profiles[1].rows = s.profiles[0].rows.clone();
+                let other = s.profiles[0].rows[0].clone();
+                s.profiles[0].rows.push(other);
+                s.profiles[0].rows[0].binding = Some(Hotkey { key: 120, mods: 0 });
                 s.profiles[0].rows[0].action = Action::Macro(vec![
                     Event {
                         key: k,
@@ -497,7 +568,7 @@ mod tests {
                 e.signal(Signal::Trigger(0, usize::MAX));
                 assert!(e.play.as_mut().unwrap().advance());
                 match scenario {
-                    0 => e.signal(Signal::Stop),
+                    0 => e.signal(Signal::Cancel),
                     1 => e.signal(Signal::Trigger(1, 1)),
                     2 => e.tick(),
                     3 => e.signal(Signal::Emergency),

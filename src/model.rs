@@ -53,96 +53,75 @@ pub enum Action {
 pub struct Row {
     pub enabled: bool,
     pub action: Action,
+    #[serde(default)]
+    pub binding: Option<Hotkey>,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Profile {
-    pub trigger: Hotkey,
     pub hold: bool,
     pub simultaneous: bool,
     pub interval: u32,
     pub rows: Vec<Row>,
 }
 
-impl Profile {
-    pub fn ready(&self) -> bool {
-        self.rows.iter().any(|r| r.enabled)
-    }
-    pub fn has_macro(&self) -> bool {
-        self.rows
-            .iter()
-            .any(|r| matches!(r.action, Action::Macro(_)))
+impl Row {
+    pub fn hotkey(&self) -> Option<Hotkey> {
+        match self.action {
+            Action::Tap(key) => Some(Hotkey { key, mods: 0 }),
+            Action::Macro(_) => self.binding,
+        }
     }
 }
-
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct Settings {
     pub profiles: [Profile; 4],
-    pub pause: Hotkey,
-    #[serde(default = "default_order")]
-    pub order: Hotkey,
     #[serde(default)]
-    pub disabled: bool,
+    pub selected: usize,
 }
-fn default_order() -> Hotkey {
-    Hotkey { key: 113, mods: 0 }
-}
-
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            profiles: [117, 118, 120, 121].map(|key| Profile {
-                trigger: Hotkey { key, mods: 0 },
+            profiles: std::array::from_fn(|_| Profile {
                 hold: false,
                 simultaneous: false,
-                interval: 50,
+                interval: 5,
                 rows: vec![],
             }),
-            pause: Hotkey { key: 119, mods: 0 },
-            order: default_order(),
-            disabled: false,
+            selected: 0,
         }
     }
 }
-
 impl Settings {
     pub fn validate(&self) -> Result<(), &'static str> {
-        let mut used = vec![];
-        for h in [self.pause, self.order]
-            .into_iter()
-            .chain(self.profiles.iter().map(|p| p.trigger))
-        {
-            if !valid(h.key)
-                || h.mods > 15
-                || modifier(h.key) & h.mods != 0
-                || (h.key == F12 && h.mods & 5 == 5)
-            {
-                return Err("该组合键不可用，请换一个按键");
-            }
-            if used.contains(&h) {
-                return Err("快捷键已被其他方案或暂停键占用");
-            }
-            used.push(h);
+        if self.selected >= 4 {
+            return Err("方案无效");
         }
         for p in &self.profiles {
-            if !(1..=MAX_MS).contains(&p.interval)
-                || p.rows.len() > MAX_ROWS
-                || (p.simultaneous && p.has_macro())
-            {
+            if !(1..=MAX_MS).contains(&p.interval) || p.rows.len() > MAX_ROWS {
                 return Err("执行参数无效");
             }
-            let mut taps = [false; 256];
+            let mut used = Vec::new();
             for r in &p.rows {
+                if let Some(h) = r.hotkey() {
+                    if !valid(h.key)
+                        || h.mods > 15
+                        || h.mods & modifier(h.key) != 0
+                        || h.key == F12 && h.mods & 5 == 5
+                    {
+                        return Err("绑定键不可用");
+                    }
+                    if r.enabled {
+                        if used.contains(&h) {
+                            return Err("按键重复，请重新绑定");
+                        }
+                        used.push(h)
+                    }
+                }
                 match &r.action {
                     Action::Tap(k) => {
                         if !valid(*k) {
                             return Err("不支持这个按键");
-                        }
-                        if p.simultaneous
-                            && r.enabled
-                            && std::mem::replace(&mut taps[*k as usize], true)
-                        {
-                            return Err("同时执行时请勿重复勾选同一按键");
                         }
                     }
                     Action::Macro(events) => {
@@ -173,7 +152,7 @@ impl Settings {
 
 #[derive(Default)]
 pub struct Recorder {
-    events: Vec<Event>,
+    pub events: Vec<Event>,
     start: Option<u32>,
     last: u32,
     held: Vec<Key>,
@@ -236,6 +215,12 @@ pub fn compile(p: &Profile) -> Vec<Batch> {
                 gap: p.interval,
             }),
             Action::Macro(events) => {
+                if events[0].ms > 0 {
+                    batches.push(Batch {
+                        edges: vec![],
+                        gap: events[0].ms,
+                    })
+                }
                 for (i, e) in events.iter().enumerate() {
                     if i == 0 || e.ms != 0 {
                         batches.push(Batch {
@@ -286,7 +271,11 @@ mod tests {
             assert_eq!(s.validate().is_ok(), ok);
         }
         s.profiles[0].interval = 5;
-        s.order = Hotkey { key: F12, mods: 7 };
+        s.profiles[0].rows.push(Row {
+            enabled: true,
+            action: Action::Macro(vec![]),
+            binding: Some(Hotkey { key: F12, mods: 7 }),
+        });
         assert!(s.validate().is_err());
     }
     #[test]
@@ -294,6 +283,7 @@ mod tests {
         let mut p = Settings::default().profiles[0].clone();
         p.rows = [65, 66, 67]
             .map(|k| Row {
+                binding: None,
                 enabled: k != 66,
                 action: Action::Tap(k),
             })
@@ -315,24 +305,28 @@ mod tests {
         let mut s = Settings::default();
         let p = &mut s.profiles[0];
         p.rows.push(Row {
+            binding: None,
             enabled: true,
             action: Action::Macro(r.finish(30)),
         });
         let steps = compile(p);
         assert_eq!(
             steps.iter().map(|b| b.gap).collect::<Vec<_>>(),
-            [10, 20, 5, 50]
+            [10, 20, 5, 5]
         );
         assert_eq!(steps[3].edges, [(162, false)]);
         assert!(s.validate().is_ok());
     }
     #[test]
     fn invalid_config_rejected() {
-        let mut s = Settings::default();
-        s.profiles[0].trigger = s.pause;
+        let s = Settings {
+            selected: 4,
+            ..Default::default()
+        };
         assert!(s.validate().is_err());
         let mut s = Settings::default();
         s.profiles[0].rows.push(Row {
+            binding: None,
             enabled: true,
             action: Action::Macro(vec![Event {
                 key: 1,
