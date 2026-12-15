@@ -211,7 +211,7 @@ fn main() {
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             class,
-            w!("老情按键"),
+            w!(""),
             STYLE,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
             (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
