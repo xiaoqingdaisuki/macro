@@ -1,5 +1,8 @@
 use crate::model::*;
 use std::{cell::RefCell, collections::VecDeque, ptr::null_mut};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+};
 use windows_sys::Win32::{
     Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
 };
@@ -26,6 +29,7 @@ struct Router {
     window: usize,
     controls: Option<[Hotkey; 2]>,
     bindings: [Option<Hotkey>; MAX_ROWS],
+    watched: [bool; 256],
     capture: Option<Capture>,
     physical: [bool; 256],
     suppressed: [bool; 256],
@@ -38,6 +42,7 @@ impl Default for Router {
             window: 0,
             controls: None,
             bindings: [None; MAX_ROWS],
+            watched: [false; 256],
             capture: None,
             physical: [false; 256],
             suppressed: [false; 256],
@@ -137,6 +142,12 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
     if !valid(k) {
         return false;
     }
+    // Avoid querying the foreground window for unrelated keystrokes.
+    if ROUTER
+        .with_borrow(|r| r.capture.is_none() && !r.watched[k as usize] && !r.physical[k as usize])
+    {
+        return false;
+    }
     let fg = unsafe { GetForegroundWindow() } as usize;
     let inside =
         pt.is_none_or(|pt| unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) } as usize == fg);
@@ -207,10 +218,56 @@ unsafe extern "system" fn pointer(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[derive(Default)]
 pub struct Hooks {
+    registered: Option<[Hotkey; 2]>,
     keyboard: HHOOK,
     mouse: HHOOK,
 }
 impl Hooks {
+    fn unregister(&mut self) {
+        if self.registered.take().is_some() {
+            for i in 1..=2 {
+                unsafe {
+                    UnregisterHotKey(null_mut(), i);
+                }
+            }
+        }
+    }
+    pub fn hotkey(&self, msg: &MSG) -> Option<Signal> {
+        if !msg.hwnd.is_null() {
+            return None;
+        }
+        let i = msg.wParam.checked_sub(1)?;
+        let key = self.registered?.get(i)?.key;
+        ((msg.lParam >> 16) as Key == key).then_some(Signal::Enable(i == 0))
+    }
+    // Register only unmodified function keys while stopped. Other combinations
+    // retain the physical key tracking and suppression of the low-level hooks.
+    fn register_idle(&mut self, keys: [Hotkey; 2]) -> bool {
+        if self.registered == Some(keys) {
+            return true;
+        }
+        self.unregister();
+        if !keys
+            .iter()
+            .all(|h| h.mods == 0 && (112..=135).contains(&h.key) && h.key != F12)
+        {
+            return false;
+        }
+        for (i, h) in keys.iter().enumerate() {
+            if unsafe { RegisterHotKey(null_mut(), i as i32 + 1, MOD_NOREPEAT, h.key.into()) } == 0
+            {
+                if i == 1 {
+                    unsafe {
+                        UnregisterHotKey(null_mut(), 1);
+                    }
+                }
+                return false;
+            }
+        }
+        self.registered = Some(keys);
+        true
+    }
+
     pub fn configure(
         &mut self,
         window: usize,
@@ -219,6 +276,12 @@ impl Hooks {
         listen: bool,
         capture: Option<Capture>,
     ) -> bool {
+        if !enabled && listen && capture.is_none() && self.register_idle(s.controls) {
+            self.clear_hooks();
+            ROUTER.with_borrow_mut(|r| *r = Router::default());
+            return true;
+        }
+        self.unregister();
         let p = &s.profiles[s.selected];
         let bindings: [Option<Hotkey>; MAX_ROWS] = std::array::from_fn(|i| {
             if enabled && capture.is_none() {
@@ -248,6 +311,13 @@ impl Hooks {
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
             r.controls = controls;
+            r.watched = [false; 256];
+            for k in [91, 92, 160, 161, 162, 163, 164, 165, F12] {
+                r.watched[k as usize] = true;
+            }
+            for h in bindings.iter().flatten().chain(controls.iter().flatten()) {
+                r.watched[h.key as usize] = true;
+            }
             r.bindings = bindings;
             r.capture = capture;
         });
@@ -272,12 +342,12 @@ impl Hooks {
             }
         }
         if keys && self.keyboard.is_null() || pointer_needed && self.mouse.is_null() {
-            self.clear();
+            self.clear_hooks();
             return false;
         }
         true
     }
-    fn clear(&mut self) {
+    fn clear_hooks(&mut self) {
         for h in [&mut self.keyboard, &mut self.mouse] {
             if !h.is_null() {
                 unsafe { UnhookWindowsHookEx(*h) };
@@ -288,7 +358,8 @@ impl Hooks {
 }
 impl Drop for Hooks {
     fn drop(&mut self) {
-        self.clear()
+        self.unregister();
+        self.clear_hooks()
     }
 }
 
@@ -393,6 +464,27 @@ mod recording_tests {
             r.pending.pop_front(),
             Some(Signal::Record(114, true, 3))
         ));
+    }
+    #[test]
+    fn registered_keys_ignore_stale_or_unknown_messages() {
+        let mut h = Hooks {
+            registered: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        let mut m = MSG {
+            wParam: 1,
+            lParam: 114 << 16,
+            ..Default::default()
+        };
+        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(true))));
+        m.wParam = 0;
+        assert!(h.hotkey(&m).is_none());
+        m.wParam = 2;
+        assert!(h.hotkey(&m).is_none());
+        m.lParam = 115 << 16;
+        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(false))));
+        h.registered = None;
+        assert!(h.hotkey(&m).is_none());
     }
     #[test]
     fn no_reserved_function_keys() {

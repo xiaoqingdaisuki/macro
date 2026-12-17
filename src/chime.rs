@@ -32,11 +32,13 @@ fn synthesize(on: bool) -> Vec<u8> {
     } else {
         (783.99, 523.25)
     };
-    for i in 0..SAMPLES {
+    wav.resize(44 + bytes as usize, 0);
+    for (i, out) in wav[44..].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        let i = i as u32;
         let t = i as f32 / RATE as f32;
         let fade = ((SAMPLES - 1 - i) as f32 / (RATE as f32 * 0.06)).min(1.0);
         let sample = bell(t, first) + 0.84 * bell(t - 0.145, second);
-        wav.extend(((sample * fade * 5000.0) as i16).to_le_bytes());
+        *out = ((sample * fade * 5000.0) as i16).to_le_bytes();
     }
     wav
 }

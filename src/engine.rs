@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{
     ptr::{null, null_mut},
+    rc::Rc,
     sync::Arc,
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -51,13 +52,19 @@ impl Worker {
             PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
             let _ = ready.send(GetCurrentThreadId());
             let mut engine = Engine::new(window, notices);
-            let timer = Timer::new();
+            let mut timer = Timer::new();
             loop {
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if msg.message == WM_QUIT {
                         return;
                     }
-                    DispatchMessageW(&msg);
+                    if msg.message == WM_HOTKEY {
+                        if let Some(signal) = engine.hooks.hotkey(&msg) {
+                            engine.signal(signal)
+                        }
+                    } else {
+                        DispatchMessageW(&msg);
+                    }
                 }
                 while let Some(signal) = hooks::next() {
                     engine.signal(signal)
@@ -97,7 +104,7 @@ impl Drop for Worker {
     }
 }
 
-struct Timer(HANDLE);
+struct Timer(HANDLE, Option<Instant>);
 impl Timer {
     fn new() -> Self {
         unsafe {
@@ -110,10 +117,10 @@ impl Timer {
             if h.is_null() {
                 h = CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS)
             }
-            Self(h)
+            Self(h, None)
         }
     }
-    fn wait(&self, due: Option<Instant>) {
+    fn wait(&mut self, due: Option<Instant>) {
         let (mut count, mut timeout) = (0, INFINITE);
         if let Some(due) = due {
             let d = due.saturating_duration_since(Instant::now());
@@ -121,17 +128,33 @@ impl Timer {
                 return;
             }
             let ticks = -(d.as_nanos().div_ceil(100) as i64);
-            if !self.0.is_null()
-                && unsafe { SetWaitableTimer(self.0, &ticks, 0, None, null(), 0) } != 0
+            if self.1 == Some(due)
+                || !self.0.is_null()
+                    && unsafe { SetWaitableTimer(self.0, &ticks, 0, None, null(), 0) } != 0
             {
+                self.1 = Some(due);
                 count = 1;
             } else {
                 timeout = d.as_millis() as u32 + 1
             }
+        } else if self.1.take().is_some() {
+            unsafe {
+                CancelWaitableTimer(self.0);
+            }
         }
         // No timeout and no active periodic timer while idle.
         unsafe {
-            MsgWaitForMultipleObjectsEx(count, &self.0, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            if MsgWaitForMultipleObjectsEx(
+                count,
+                &self.0,
+                timeout,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            ) == WAIT_OBJECT_0
+                && count == 1
+            {
+                self.1 = None;
+            }
         }
     }
 }
@@ -160,81 +183,66 @@ fn submit(events: &[INPUT]) -> usize {
 #[cfg(test)]
 use tests::submit;
 
-struct Step {
+struct Plan {
+    mask: u64,
     native: Vec<INPUT>,
-    batch: Batch,
-    mouse_down: bool,
+    seq: Sequence,
+}
+impl Plan {
+    fn new(p: &Profile, mask: u64) -> Self {
+        let seq = compile(p, mask);
+        let native = seq.edges.iter().map(|&(k, d)| input(k, d)).collect();
+        Self { mask, native, seq }
+    }
 }
 struct Playback {
     mask: u64,
     target: usize,
-    steps: Vec<Step>,
+    plan: Rc<Plan>,
     cursor: usize,
     due: Instant,
-    held: Vec<Key>,
+    // Validated sequences never press a virtual key twice without releasing it.
+    held: [Key; 256],
+    held_len: usize,
 }
 impl Playback {
-    fn new(mask: u64, target: usize, p: &Profile) -> Self {
-        let mut group = Profile {
-            rows: Vec::new(),
-            hold: p.hold,
-            interval: p.interval,
-            simultaneous: p.simultaneous,
-        };
-        group.rows.extend(
-            p.rows
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| mask & (1 << i) != 0)
-                .map(|(_, r)| r.clone()),
-        );
-        let steps = compile(&group)
-            .into_iter()
-            .map(|batch| {
-                let native = batch.edges.iter().map(|&(k, d)| input(k, d)).collect();
-                let mouse_down = batch.edges.iter().any(|&(k, d)| d && mouse(k));
-                Step {
-                    native,
-                    batch,
-                    mouse_down,
-                }
-            })
-            .collect();
+    fn new(plan: Rc<Plan>, target: usize) -> Self {
         Self {
-            mask,
+            mask: plan.mask,
             target,
-            steps,
+            plan,
             cursor: 0,
             due: Instant::now(),
-            held: Vec::with_capacity(16),
+            held: [0; 256],
+            held_len: 0,
         }
     }
     fn advance(&mut self) -> bool {
-        let step = &self.steps[self.cursor];
-        let n = if step.native.is_empty() {
-            0
-        } else {
-            submit(&step.native)
-        };
-        for &(k, down) in &step.batch.edges[..n] {
+        let seq = &self.plan.seq;
+        let range = seq.bounds(self.cursor);
+        let native = &self.plan.native[range.clone()];
+        let n = if native.is_empty() { 0 } else { submit(native) };
+        for &(k, down) in &seq.edges[range][..n] {
             if down {
-                self.held.push(k)
-            } else {
-                self.held.retain(|key| *key != k)
+                self.held[self.held_len] = k;
+                self.held_len += 1;
+            } else if let Some(i) = self.held[..self.held_len].iter().rposition(|&h| h == k) {
+                self.held.copy_within(i + 1..self.held_len, i);
+                self.held_len -= 1;
             }
         }
-        let gap = Duration::from_millis(step.batch.gap as u64);
+        let gap = Duration::from_millis(seq.steps[self.cursor].gap.into());
         let now = Instant::now();
         self.due += gap;
         // Avoid emitting a burst after a scheduler stall.
         if self.due <= now {
             self.due = now + gap
         }
-        self.cursor = (self.cursor + 1) % self.steps.len();
-        n == step.native.len()
+        self.cursor = (self.cursor + 1) % seq.steps.len();
+        n == native.len()
     }
     fn pointer_outside(&self) -> bool {
-        if !self.steps[self.cursor].mouse_down {
+        if !self.plan.seq.steps[self.cursor].mouse_down {
             return false;
         }
         let mut pt = POINT::default();
@@ -246,7 +254,7 @@ impl Playback {
 }
 impl Drop for Playback {
     fn drop(&mut self) {
-        for k in self.held.drain(..).rev() {
+        for &k in self.held[..self.held_len].iter().rev() {
             submit(&[input(k, false)]);
         }
     }
@@ -260,6 +268,7 @@ struct Engine {
     enabled: bool,
     listen: bool,
     play: Option<Playback>,
+    cached: Option<Rc<Plan>>,
     capture: Option<Capture>,
     recorder: Recorder,
     expires: Instant,
@@ -274,6 +283,7 @@ impl Engine {
             enabled: false,
             listen: false,
             play: None,
+            cached: None,
             capture: None,
             recorder: Recorder::default(),
             expires: Instant::now(),
@@ -299,13 +309,17 @@ impl Engine {
         }
     }
     fn reset(&mut self) {
+        self.cached = None;
         self.play = None;
         self.capture = None;
         self.recorder = Recorder::default();
     }
     fn stop(&mut self, msg: Option<&'static str>) {
         let capturing = self.capture.is_some();
-        self.reset();
+        self.play = None;
+        if capturing {
+            self.reset()
+        }
         self.notify(Notice::Idle(msg));
         if capturing {
             self.configure();
@@ -349,11 +363,12 @@ impl Engine {
             return;
         }
         self.play = None;
-        self.play = Some(Playback::new(
-            mask,
-            target,
-            &self.settings.profiles[self.settings.selected],
-        ));
+        let p = &self.settings.profiles[self.settings.selected];
+        // Keep one plan for repeated presses; Apply, capture and disable invalidate it.
+        if self.cached.as_ref().is_none_or(|plan| plan.mask != mask) {
+            self.cached = Some(Rc::new(Plan::new(p, mask)));
+        }
+        self.play = Some(Playback::new(self.cached.as_ref().unwrap().clone(), target));
         self.notify(Notice::Running(mask));
     }
     fn signal(&mut self, signal: Signal) {
@@ -439,11 +454,13 @@ impl Engine {
         }
     }
     fn deadline(&self) -> Option<Instant> {
+        let next = self
+            .play
+            .as_ref()
+            .map(|p| p.due)
+            .or_else(|| self.capture.map(|_| self.expires))?;
         let check = Instant::now() + Duration::from_millis(80);
-        if self.capture.is_some() {
-            return Some(self.expires.min(check));
-        }
-        self.play.as_ref().map(|p| p.due.min(check))
+        Some(next.min(check))
     }
     fn tick(&mut self) {
         if let Some(run) = self.play.as_mut() {
@@ -519,7 +536,7 @@ mod tests {
             });
             e.signal(Signal::Trigger(0, 1));
             assert_eq!(
-                e.play.as_ref().unwrap().steps[0].batch.edges,
+                e.play.as_ref().unwrap().plan.seq.edges,
                 [(65, true), (65, false)]
             );
             e.signal(Signal::Trigger(1, 1));
@@ -565,6 +582,61 @@ mod tests {
         });
     }
     #[test]
+    fn delayed_macro_groups_zero_gap_edges_and_balances_chords() {
+        let mut e = engine(false);
+        let row = &mut Arc::make_mut(&mut e.settings).profiles[0].rows[0];
+        row.binding = Some(Hotkey { key: 120, mods: 0 });
+        row.action = Action::Macro(
+            [
+                Event {
+                    key: 65,
+                    down: true,
+                    ms: 15,
+                },
+                Event {
+                    key: 66,
+                    down: true,
+                    ms: 0,
+                },
+                Event {
+                    key: 65,
+                    down: false,
+                    ms: 50,
+                },
+                Event {
+                    key: 66,
+                    down: false,
+                    ms: 0,
+                },
+            ]
+            .into(),
+        );
+        e.signal(Signal::Trigger(0, 1));
+        let r = e.play.as_mut().unwrap();
+        assert!(r.advance());
+        assert_eq!(r.held_len, 0);
+        assert!(r.advance());
+        assert_eq!(r.held_len, 2);
+        assert!(r.advance());
+        assert_eq!(r.held_len, 0);
+        assert_eq!(r.cursor, 0);
+        assert_eq!(
+            r.plan.seq.steps.iter().map(|s| s.gap).collect::<Vec<_>>(),
+            [15, 50, 5]
+        );
+    }
+    #[test]
+    fn reuses_only_matching_plans_and_invalidates_on_reset() {
+        let mut e = engine(false);
+        e.signal(Signal::Trigger(0, 1));
+        let first = e.play.as_ref().unwrap().plan.clone();
+        e.signal(Signal::Trigger(0, 1));
+        e.signal(Signal::Trigger(0, 2));
+        assert!(Rc::ptr_eq(&first, &e.play.as_ref().unwrap().plan));
+        e.reset();
+        assert!(e.cached.is_none());
+    }
+    #[test]
     fn interrupted_recording_releases_mouse_on_stop_switch_focus_loss_and_exit() {
         for scenario in 0..5 {
             for k in [1, 2, 4, 5, 6] {
@@ -573,18 +645,21 @@ mod tests {
                 let other = s.profiles[0].rows[0].clone();
                 s.profiles[0].rows.push(other);
                 s.profiles[0].rows[0].binding = Some(Hotkey { key: 120, mods: 0 });
-                s.profiles[0].rows[0].action = Action::Macro(vec![
-                    Event {
-                        key: k,
-                        down: true,
-                        ms: 0,
-                    },
-                    Event {
-                        key: k,
-                        down: false,
-                        ms: 5000,
-                    },
-                ]);
+                s.profiles[0].rows[0].action = Action::Macro(
+                    vec![
+                        Event {
+                            key: k,
+                            down: true,
+                            ms: 0,
+                        },
+                        Event {
+                            key: k,
+                            down: false,
+                            ms: 5000,
+                        },
+                    ]
+                    .into(),
+                );
                 e.signal(Signal::Trigger(0, usize::MAX));
                 assert!(e.play.as_mut().unwrap().advance());
                 match scenario {

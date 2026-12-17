@@ -63,13 +63,15 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
         }) else {
             return;
         };
-        if animate {
+        if animate && IsIconic(hwnd) == 0 {
             SetTimer(hwnd, 1, 15, None);
         } else {
             KillTimer(hwnd, 1);
         }
         InvalidateRect(hwnd, null(), 0);
-        UpdateWindow(hwnd);
+        if IsIconic(hwnd) == 0 {
+            UpdateWindow(hwnd);
+        }
         if let Some(project) = link {
             let url = if project {
                 w!("https://github.com/xiaoqingdaisuki/macro")
@@ -106,10 +108,45 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
     unsafe {
         match msg {
             WM_TIMER if w == 1 => {
-                update(hwnd, |_| {});
+                let dirty = APP.with_borrow_mut(|a| {
+                    let app = a.as_mut()?;
+                    let (start, _) = app.animation?;
+                    if start.elapsed().as_millis() >= 160 || IsIconic(hwnd) != 0 {
+                        app.animation = None;
+                        KillTimer(hwnd, 1);
+                    }
+                    let px = |x| scale(x, app.dpi);
+                    Some(RECT {
+                        left: px(355),
+                        top: px(50),
+                        right: px(400),
+                        bottom: px(78),
+                    })
+                });
+                if let Some(r) = dirty {
+                    InvalidateRect(hwnd, &r, 0);
+                } else {
+                    KillTimer(hwnd, 1);
+                }
                 return 0;
             }
             WM_ERASEBKGND => return 1,
+            WM_PAINT if IsIconic(hwnd) != 0 => {
+                ValidateRect(hwnd, null());
+                return 0;
+            }
+            WM_SIZE if w == SIZE_MINIMIZED as usize => {
+                APP.with_borrow_mut(|a| {
+                    if let Some(app) = a {
+                        app.fonts = Default::default();
+                    }
+                });
+                return 0;
+            }
+            WM_SIZE => {
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             WM_PAINT => {
                 APP.with_borrow_mut(|a| {
                     if let Some(app) = a {
@@ -144,8 +181,43 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 SetCursor(LoadCursorW(null_mut(), id));
                 return 1;
             }
+            WM_KEYDOWN if w == 9 => {
+                let dirty = APP.with_borrow_mut(|a| {
+                    let app = a.as_mut()?;
+                    if !app.handles_key(9) {
+                        return None;
+                    }
+                    let rect = |app: &App| {
+                        app.focus
+                            .and_then(|i| app.buttons.get(i))
+                            .map(|(_, [x, y, w, h])| {
+                                let px = |n| scale(n, app.dpi);
+                                RECT {
+                                    left: px(*x) - 1,
+                                    top: px(*y) - 1,
+                                    right: px(x + w) + 1,
+                                    bottom: px(y + h) + 1,
+                                }
+                            })
+                    };
+                    let old = rect(app);
+                    app.key(9, GetKeyState(16) < 0);
+                    Some([old, rect(app)])
+                });
+                if let Some(regions) = dirty {
+                    for rect in regions.iter().flatten() {
+                        InvalidateRect(hwnd, rect, 0);
+                    }
+                    if IsIconic(hwnd) == 0 {
+                        UpdateWindow(hwnd);
+                    }
+                }
+                return 0;
+            }
             WM_KEYDOWN => {
-                update(hwnd, |a| a.key(w, GetKeyState(16) < 0));
+                if APP.with_borrow(|a| a.as_ref().is_some_and(|app| app.handles_key(w))) {
+                    update(hwnd, |a| a.key(w, GetKeyState(16) < 0));
+                }
                 return 0;
             }
             WM_DPICHANGED => {
@@ -170,6 +242,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 return 0;
             }
             engine::CHANGED => {
+                // Drain redundant notifications before handling all queued engine events.
+                let mut pending = MSG::default();
+                while PeekMessageW(
+                    &mut pending,
+                    hwnd,
+                    engine::CHANGED,
+                    engine::CHANGED,
+                    PM_REMOVE,
+                ) != 0
+                {}
                 update(hwnd, App::receive);
                 return 0;
             }

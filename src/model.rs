@@ -46,7 +46,7 @@ pub struct Event {
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub enum Action {
     Tap(Key),
-    Macro(Vec<Event>),
+    Macro(std::sync::Arc<[Event]>),
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]
@@ -158,7 +158,7 @@ impl Settings {
                             return Err("录制长度无效");
                         }
                         let mut duration = 0;
-                        for e in events {
+                        for e in events.iter() {
                             duration += e.ms.min(MAX_MS + 1);
                             if !valid(e.key)
                                 || duration > MAX_MS
@@ -253,52 +253,72 @@ impl Recorder {
     }
 }
 
-// Each batch is sent in a single SendInput call. The gap comes after the batch.
-pub struct Batch {
-    pub edges: Vec<(Key, bool)>,
+// Steps index contiguous edges. A macro has at most MAX_EVENTS edges.
+pub struct Step {
+    pub end: usize,
     pub gap: u32,
+    pub mouse_down: bool,
 }
-pub fn compile(p: &Profile) -> Vec<Batch> {
-    let mut batches = vec![];
-    let mut chord = vec![];
-    for r in p.rows.iter().filter(|r| r.enabled) {
-        match &r.action {
-            Action::Tap(k) if p.simultaneous => chord.push((*k, true)),
-            Action::Tap(k) => batches.push(Batch {
-                edges: vec![(*k, true), (*k, false)],
-                gap: p.interval,
-            }),
+pub struct Sequence {
+    pub edges: Vec<(Key, bool)>,
+    pub steps: Vec<Step>,
+}
+impl Sequence {
+    fn finish_step(&mut self, gap: u32) {
+        let start = self.steps.last().map_or(0, |s| s.end);
+        let mouse_down = self.edges[start..].iter().any(|&(k, d)| d && mouse(k));
+        self.steps.push(Step {
+            end: self.edges.len(),
+            gap,
+            mouse_down,
+        });
+    }
+    pub fn bounds(&self, i: usize) -> std::ops::Range<usize> {
+        let start = if i == 0 { 0 } else { self.steps[i - 1].end };
+        start..self.steps[i].end
+    }
+}
+pub fn compile(p: &Profile, mask: u64) -> Sequence {
+    let mut seq = Sequence {
+        edges: Vec::new(),
+        steps: Vec::new(),
+    };
+    let mut chord = [0; MAX_ROWS];
+    let mut count = 0;
+    for (i, row) in p.rows.iter().enumerate() {
+        if !row.enabled || mask & (1 << i) == 0 {
+            continue;
+        }
+        match &row.action {
+            Action::Tap(k) if p.simultaneous => {
+                chord[count] = *k;
+                count += 1;
+            }
+            Action::Tap(k) => {
+                seq.edges.extend([(*k, true), (*k, false)]);
+                seq.finish_step(p.interval);
+            }
             Action::Macro(events) => {
-                if events[0].ms > 0 {
-                    batches.push(Batch {
-                        edges: vec![],
-                        gap: events[0].ms,
-                    })
-                }
-                for (i, e) in events.iter().enumerate() {
-                    if i == 0 || e.ms != 0 {
-                        batches.push(Batch {
-                            edges: vec![],
-                            gap: p.interval,
-                        })
+                seq.edges.reserve(events.len());
+                seq.steps.reserve(events.len() + 1);
+                for e in events.iter() {
+                    if e.ms != 0 {
+                        seq.finish_step(e.ms)
                     }
-                    let b = batches.last_mut().unwrap();
-                    b.edges.push((e.key, e.down));
-                    b.gap = events.get(i + 1).map_or(p.interval, |next| next.ms);
+                    seq.edges.push((e.key, e.down));
                 }
+                seq.finish_step(p.interval);
             }
         }
     }
-    if !chord.is_empty() {
-        for i in (0..chord.len()).rev() {
-            chord.push((chord[i].0, false))
-        }
-        batches.push(Batch {
-            edges: chord,
-            gap: p.interval,
-        });
+    if count > 0 {
+        seq.edges.reserve(count * 2);
+        seq.edges.extend(chord[..count].iter().map(|&k| (k, true)));
+        seq.edges
+            .extend(chord[..count].iter().rev().map(|&k| (k, false)));
+        seq.finish_step(p.interval);
     }
-    batches
+    seq
 }
 
 #[cfg(test)]
@@ -327,7 +347,7 @@ mod tests {
         s.profiles[0].interval = 5;
         s.profiles[0].rows.push(Row {
             enabled: true,
-            action: Action::Macro(vec![]),
+            action: Action::Macro(vec![].into()),
             binding: Some(Hotkey { key: F12, mods: 7 }),
         });
         assert!(s.validate().is_err());
@@ -386,10 +406,10 @@ mod tests {
             })
             .to_vec();
         p.simultaneous = false;
-        assert_eq!(compile(&p).len(), 2);
+        assert_eq!(compile(&p, u64::MAX).steps.len(), 2);
         p.simultaneous = true;
         assert_eq!(
-            compile(&p)[0].edges,
+            compile(&p, u64::MAX).edges,
             [(65, true), (67, true), (67, false), (65, false)]
         );
     }
@@ -405,14 +425,14 @@ mod tests {
         p.rows.push(Row {
             binding: None,
             enabled: true,
-            action: Action::Macro(r.finish(30)),
+            action: Action::Macro(r.finish(30).into()),
         });
-        let steps = compile(p);
+        let seq = compile(p, u64::MAX);
         assert_eq!(
-            steps.iter().map(|b| b.gap).collect::<Vec<_>>(),
+            seq.steps.iter().map(|b| b.gap).collect::<Vec<_>>(),
             [10, 20, 5, 5]
         );
-        assert_eq!(steps[3].edges, [(162, false)]);
+        assert_eq!(seq.edges[seq.bounds(3)], [(162, false)]);
         assert!(s.validate().is_ok());
     }
     #[test]
@@ -426,11 +446,14 @@ mod tests {
         s.profiles[0].rows.push(Row {
             binding: None,
             enabled: true,
-            action: Action::Macro(vec![Event {
-                key: 1,
-                down: true,
-                ms: 0,
-            }]),
+            action: Action::Macro(
+                vec![Event {
+                    key: 1,
+                    down: true,
+                    ms: 0,
+                }]
+                .into(),
+            ),
         });
         assert!(s.validate().is_err());
     }

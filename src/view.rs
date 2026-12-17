@@ -580,12 +580,65 @@ unsafe fn dim(bits: *mut std::ffi::c_void, len: usize) {
         }
     }
 }
+#[derive(Default)]
+pub struct Fonts {
+    dpi: i32,
+    handles: [HFONT; 4],
+}
+impl Fonts {
+    fn get(&mut self, dpi: i32) -> [HFONT; 4] {
+        if self.dpi != dpi {
+            *self = Self::default();
+            self.dpi = dpi;
+            unsafe {
+                self.handles =
+                    [(11, 400), (13, 400), (13, 500), (17, 700)].map(|(size, weight)| {
+                        CreateFontW(
+                            -scale(size, dpi),
+                            0,
+                            0,
+                            0,
+                            weight,
+                            0,
+                            0,
+                            0,
+                            DEFAULT_CHARSET as u32,
+                            0,
+                            0,
+                            ANTIALIASED_QUALITY as u32,
+                            0,
+                            w!("Microsoft YaHei"),
+                        )
+                    });
+            }
+        }
+        self.handles
+    }
+}
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for f in self.handles {
+            if !f.is_null() {
+                unsafe {
+                    DeleteObject(f);
+                }
+            }
+        }
+    }
+}
+
 pub fn paint(hwnd: HWND, app: &mut App) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let screen = BeginPaint(hwnd, &mut ps);
+        let r = ps.rcPaint;
+        let (left, top) = (r.left, r.top);
+        let (width, height) = (r.right - left, r.bottom - top);
+        if width <= 0 || height <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
         let dc = CreateCompatibleDC(screen);
-        let (width, height) = (scale(WIDTH, app.dpi), scale(HEIGHT, app.dpi));
         let z = if app.dpi < 144 { 2 } else { 1 };
         let mut bits = std::ptr::null_mut();
         let info = BITMAPINFO {
@@ -617,24 +670,8 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         SelectObject(dc, GetStockObject(DC_BRUSH));
         SelectObject(dc, GetStockObject(DC_PEN));
         SetBkMode(dc, TRANSPARENT as i32);
-        let fonts = [(11, 400), (13, 400), (13, 500), (17, 700)].map(|(size, weight)| {
-            CreateFontW(
-                -scale(size, app.dpi * z),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET as u32,
-                0,
-                0,
-                ANTIALIASED_QUALITY as u32,
-                0,
-                w!("Microsoft YaHei"),
-            )
-        });
+        let fonts = app.fonts.get(app.dpi * z);
+        SetViewportOrgEx(dc, -left * z, -top * z, std::ptr::null_mut());
         let mut c = Canvas {
             dc,
             dpi: app.dpi * z,
@@ -686,13 +723,12 @@ pub fn paint(hwnd: HWND, app: &mut App) {
                 }
             }
         }
-        BitBlt(screen, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+        SetViewportOrgEx(dc, 0, 0, std::ptr::null_mut());
+        BitBlt(screen, left, top, width, height, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
         DeleteObject(bitmap);
         DeleteDC(dc);
-        for f in fonts {
-            DeleteObject(f);
-        }
+
         EndPaint(hwnd, &ps);
     }
 }

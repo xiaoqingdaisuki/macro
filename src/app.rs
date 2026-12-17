@@ -92,6 +92,7 @@ pub struct App {
     pub buttons: Vec<(Button, Rect)>,
     pub focus: Option<usize>,
     pub dpi: i32,
+    pub fonts: crate::view::Fonts,
     pub animation: Option<(Instant, f32)>,
     pub link: Option<bool>,
     writable: bool,
@@ -117,6 +118,7 @@ impl App {
             buttons: vec![],
             focus: None,
             dpi,
+            fonts: Default::default(),
             animation: None,
             link: None,
             writable,
@@ -207,7 +209,7 @@ impl App {
         let entry = Row {
             enabled: row.is_none_or(|i| self.profile().rows[i].enabled),
             binding: d.binding,
-            action: Action::Macro(d.events.clone()),
+            action: Action::Macro(d.events.clone().into()),
         };
         if self.change(|p| {
             if let Some(i) = row {
@@ -428,6 +430,8 @@ impl App {
                     self.commit()
                 }
             }
+            Hold(v) if v == self.profile().hold => {}
+            Order(v) if v == self.profile().simultaneous => {}
             Hold(v) => {
                 self.change(|p| p.hold = v);
             }
@@ -468,7 +472,7 @@ impl App {
                 if let Action::Macro(es) = &r.action {
                     self.draft = Some(Draft {
                         row: Some(i),
-                        events: es.clone(),
+                        events: es.to_vec(),
                         binding: r.binding,
                         page: 0,
                     });
@@ -477,6 +481,18 @@ impl App {
             }
             Dismiss => {}
         }
+    }
+    pub fn handles_key(&self, k: usize) -> bool {
+        if self.warning.is_some() {
+            return matches!(k, 13 | 27 | 32);
+        }
+        if self.capture.is_some() {
+            return false;
+        }
+        if self.edit.is_some() {
+            return matches!(k,8|9|13|27|46|48..=57|96..=105) || self.focus.is_some();
+        }
+        matches!(k, 9 | 27) || (matches!(k, 13 | 32) && self.focus.is_some())
     }
     pub fn key(&mut self, k: usize, shift: bool) {
         if self.warning.is_some() {
