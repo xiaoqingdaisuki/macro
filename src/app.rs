@@ -7,6 +7,21 @@ use crate::{
 use std::{sync::Arc, time::Instant};
 pub const PAGE: usize = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+    Gap,
+    Press,
+    Event(usize),
+}
+#[derive(Default)]
+pub struct Diagnostics {
+    pub controls: u64,
+    pub last_control: Option<bool>,
+    pub activations: u64,
+    pub submitted: u64,
+    pub sound: Option<bool>,
+    pub issue: Option<&'static str>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Select(usize),
     Enable,
@@ -18,7 +33,8 @@ pub enum Button {
     Record,
     Hold(bool),
     Order(bool),
-    Interval(Option<usize>),
+    Interval(Timing),
+    Diagnostics,
     Check(usize),
     Shift(usize, i32),
     Remove(usize),
@@ -85,7 +101,10 @@ pub struct App {
     pub page: usize,
     pub running: u64,
     pub capture: Option<Capture>,
-    pub edit: Option<(Option<usize>, String)>,
+    pub edit: Option<(Timing, String)>,
+    pub diagnostics: Diagnostics,
+    pub show_diagnostics: bool,
+    pub acknowledge: bool,
     pub draft: Option<Draft>,
     pub select_number: bool,
     pub warning: Option<&'static str>,
@@ -112,6 +131,9 @@ impl App {
             running: 0,
             capture: None,
             edit: None,
+            diagnostics: Diagnostics::default(),
+            show_diagnostics: false,
+            acknowledge: false,
             draft: None,
             select_number: false,
             warning: None,
@@ -131,6 +153,12 @@ impl App {
             a.warning = Some("配置读取失败，修改仅本次有效")
         }
         a
+    }
+    pub fn ready(&self) -> bool {
+        self.profile()
+            .rows
+            .iter()
+            .any(|r| r.enabled && r.hotkey().is_some())
     }
     pub fn profile(&self) -> &Profile {
         &self.s.profiles[self.s.selected]
@@ -245,20 +273,37 @@ impl App {
                     self.replacing = None;
                     self.animation = None;
                     if matches!(n, Notice::Failed) {
-                        self.warning = Some("监听失败，已停止")
+                        self.show_diagnostics = false;
+                        self.warning = Some("监听失败，已停止");
+                        self.diagnostics.issue = self.warning
                     }
                 }
                 Notice::Enable(on) => {
+                    self.diagnostics.controls += 1;
+                    self.diagnostics.last_control = Some(on);
+                    self.acknowledge = true;
+                    if self.enabled == on {
+                        continue;
+                    }
                     self.animation = Some((Instant::now(), self.position()));
                     self.enabled = on;
                     self.running = 0;
                 }
-                Notice::Running(mask) => self.running = mask,
+                Notice::Running(mask) => {
+                    self.running = mask;
+                    self.diagnostics.activations += 1;
+                    self.diagnostics.issue = None;
+                }
+                Notice::Submitted => self.diagnostics.submitted += 1,
                 Notice::Idle(msg) => {
                     self.running = 0;
                     self.pending = None;
                     if self.capture.take() == Some(Capture::Record) {
                         self.cancel_segment();
+                    }
+                    if msg.is_some() {
+                        self.diagnostics.issue = msg;
+                        self.show_diagnostics = false;
                     }
                     self.warning = msg;
                 }
@@ -334,6 +379,7 @@ impl App {
             return;
         }
         match b {
+            Diagnostics => self.show_diagnostics = true,
             Link(project) => self.link = Some(project),
             Select(i) => {
                 if i == self.s.selected {
@@ -407,17 +453,21 @@ impl App {
                 if let Some((target, v)) = self.edit.take() {
                     if let Ok(ms) = v.parse::<u32>()
                         && ms <= MAX_MS
-                        && (ms > 0 || target.is_some())
+                        && (ms > 0 || target != Timing::Gap)
                     {
-                        if let Some(i) = target {
-                            self.draft.as_mut().unwrap().events[i].ms = ms
-                        } else {
-                            self.change(|p| p.interval = ms);
+                        match target {
+                            Timing::Event(i) => self.draft.as_mut().unwrap().events[i].ms = ms,
+                            Timing::Gap => {
+                                self.change(|p| p.interval = ms);
+                            }
+                            Timing::Press => {
+                                self.change(|p| p.press_ms = ms);
+                            }
                         }
                     } else {
                         self.edit = Some((target, v));
                         self.select_number = true;
-                        self.warning = Some(if target.is_some() {
+                        self.warning = Some(if target != Timing::Gap {
                             "请输入 0 至 60000 之间的整数"
                         } else {
                             "请输入 1 至 60000 之间的整数"
@@ -439,10 +489,11 @@ impl App {
                 self.change(|p| p.simultaneous = v);
             }
             Interval(i) => {
-                let ms = i.map_or_else(
-                    || self.profile().interval,
-                    |j| self.draft.as_ref().unwrap().events[j].ms,
-                );
+                let ms = match i {
+                    Timing::Gap => self.profile().interval,
+                    Timing::Press => self.profile().press_ms,
+                    Timing::Event(j) => self.draft.as_ref().unwrap().events[j].ms,
+                };
                 self.edit = Some((i, ms.to_string()));
                 self.select_number = true;
                 self.sync()
@@ -479,11 +530,11 @@ impl App {
                     self.sync()
                 }
             }
-            Dismiss => {}
+            Dismiss => self.show_diagnostics = false,
         }
     }
     pub fn handles_key(&self, k: usize) -> bool {
-        if self.warning.is_some() {
+        if self.warning.is_some() || self.show_diagnostics {
             return matches!(k, 13 | 27 | 32);
         }
         if self.capture.is_some() {
@@ -495,7 +546,7 @@ impl App {
         matches!(k, 9 | 27) || (matches!(k, 13 | 32) && self.focus.is_some())
     }
     pub fn key(&mut self, k: usize, shift: bool) {
-        if self.warning.is_some() {
+        if self.warning.is_some() || self.show_diagnostics {
             if matches!(k, 13 | 27 | 32) {
                 self.click(Button::Dismiss)
             }

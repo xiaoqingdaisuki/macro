@@ -29,6 +29,7 @@ pub enum Notice {
     Enable(bool),
     Progress(Event),
     Running(u64),
+    Submitted,
     Idle(Option<&'static str>),
     Captured(Capture, Hotkey),
     Recorded(Vec<Event>),
@@ -204,6 +205,7 @@ struct Playback {
     // Validated sequences never press a virtual key twice without releasing it.
     held: [Key; 256],
     held_len: usize,
+    submitted: bool,
 }
 impl Playback {
     fn new(plan: Rc<Plan>, target: usize) -> Self {
@@ -215,6 +217,7 @@ impl Playback {
             due: Instant::now(),
             held: [0; 256],
             held_len: 0,
+            submitted: false,
         }
     }
     fn advance(&mut self) -> bool {
@@ -222,6 +225,7 @@ impl Playback {
         let range = seq.bounds(self.cursor);
         let native = &self.plan.native[range.clone()];
         let n = if native.is_empty() { 0 } else { submit(native) };
+        self.submitted |= n > 0;
         for &(k, down) in &seq.edges[range][..n] {
             if down {
                 self.held[self.held_len] = k;
@@ -423,7 +427,11 @@ impl Engine {
                 }
             }
             Signal::Enable(on) => {
-                if self.listen && self.capture.is_none() && self.enabled != on {
+                if self.listen && self.capture.is_none() {
+                    if self.enabled == on {
+                        self.notify(Notice::Enable(on));
+                        return;
+                    }
                     self.reset();
                     self.enabled = on;
                     self.notify(Notice::Enable(on));
@@ -467,10 +475,13 @@ impl Engine {
             if unsafe { GetForegroundWindow() } as usize != run.target {
                 self.stop(None);
             } else if Instant::now() >= run.due {
+                let first = !run.submitted;
                 if run.pointer_outside() {
                     self.stop(Some("鼠标移出目标窗口，已停止"));
                 } else if !run.advance() {
-                    self.stop(Some("输入发送失败，已停止。请检查目标程序权限"));
+                    self.stop(Some("Windows 未完整接收输入，已停止"));
+                } else if first && run.submitted {
+                    self.notify(Notice::Submitted);
                 }
             }
         } else if self.capture.is_some()
@@ -513,6 +524,34 @@ mod tests {
             action: Action::Tap(65),
         });
         e
+    }
+    #[test]
+    fn repeated_enable_acknowledges_without_resetting_playback() {
+        let mut e = engine(false);
+        let (tx, rx) = mpsc::channel();
+        e.tx = tx;
+        e.listen = true;
+        e.signal(Signal::Trigger(0, 1));
+        e.signal(Signal::Enable(true));
+        assert!(matches!(rx.try_recv(), Ok(Notice::Running(1))));
+        assert!(matches!(rx.try_recv(), Ok(Notice::Enable(true))));
+        assert!(e.play.is_some());
+    }
+    #[test]
+    fn timed_press_releases_on_interruption() {
+        let mut e = engine(false);
+        Arc::make_mut(&mut e.settings).profiles[0].press_ms = 35;
+        e.signal(Signal::Trigger(0, 1));
+        let run = e.play.as_mut().unwrap();
+        assert!(run.advance());
+        assert_eq!(run.held_len, 1);
+        assert_eq!(run.plan.seq.steps[0].gap, 35);
+        assert_eq!(run.plan.seq.steps[1].gap, 5);
+        e.signal(Signal::Emergency);
+        SENT.with_borrow(|log| unsafe {
+            assert_eq!(log.len(), 2);
+            assert_ne!(log[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0)
+        });
     }
     #[test]
     fn switch_ignores_release_and_stops_on_second_press() {

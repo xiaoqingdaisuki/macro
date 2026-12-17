@@ -43,7 +43,7 @@ fn synthesize(on: bool) -> Vec<u8> {
     wav
 }
 
-pub fn play(on: bool) {
+pub fn play(on: bool) -> bool {
     // Asynchronous playback requires the sample buffer to outlive the call.
     static TONES: [OnceLock<Vec<u8>>; 2] = [OnceLock::new(), OnceLock::new()];
     let wave = TONES[on as usize].get_or_init(|| synthesize(on));
@@ -52,7 +52,7 @@ pub fn play(on: bool) {
             wave.as_ptr().cast(),
             null_mut(),
             SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
-        );
+        ) != 0
     }
 }
 

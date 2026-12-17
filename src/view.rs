@@ -21,6 +21,7 @@ const LIGHT: u32 = 0xeaf1ff;
 const GREEN: u32 = 0x0d866a;
 const RED: u32 = 0xc43646;
 const MUTED: u32 = 0x8194b3;
+const DIAGNOSTICS: Rect = [24, 18, 360, 250];
 const NOTICE: Rect = [45, 66, 318, 154];
 const NUMBER: Rect = [52, 49, 304, 188];
 const CAPTURE: Rect = [48, 50, 312, 186];
@@ -30,6 +31,8 @@ const RECORDER: Rect = [10, 10, 388, 266];
 pub fn backdrop(a: &App, x: i32, y: i32) -> Option<Button> {
     let (r, action) = if a.warning.is_some() {
         (NOTICE, Button::Dismiss)
+    } else if a.show_diagnostics {
+        (DIAGNOSTICS, Button::Dismiss)
     } else if a.edit.is_some() {
         (NUMBER, Button::Cancel)
     } else if a.capture.is_some_and(|c| c != Capture::Record) {
@@ -231,6 +234,8 @@ impl Canvas {
     fn header(&mut self, a: &App) {
         self.block([0, 0, WIDTH, 42], WHITE, 0);
         self.left([14, 0, 172, 42], "老情按键", 3, TEXT);
+        self.mid([91, 6, 40, 30], "诊断", 0, BLUE);
+        self.hit([91, 6, 40, 30], Button::Diagnostics);
         let check = [134, 14, 14, 14];
         if a.s.chime {
             self.block(check, BLUE, 4);
@@ -259,6 +264,8 @@ impl Canvas {
             [296, 48, 61, 32],
             if !a.enabled {
                 "已停止"
+            } else if !a.ready() {
+                "无按键"
             } else if a.running != 0 {
                 "执行中"
             } else {
@@ -307,7 +314,7 @@ impl Canvas {
         self.hit(rec, Button::Record);
         let p = a.profile();
         if p.rows.is_empty() {
-            self.mid([14, 130, 181, 132], "暂无按键", 1, MUTED)
+            self.mid([14, 130, 181, 132], "请先添加并勾选按键", 1, MUTED)
         }
         let h = if p.rows.len() > PAGE { 23 } else { 28 };
         for (i, r) in p.rows.iter().enumerate().skip(a.page * PAGE).take(PAGE) {
@@ -357,18 +364,23 @@ impl Canvas {
     fn parameters(&mut self, a: &App) {
         let p = a.profile();
         self.block([207, 86, 191, 190], WHITE, 12);
-        for (i, title) in ["启用", "停止", "间隔"].iter().enumerate() {
-            let y = 96 + i as i32 * 34;
-            self.left([220, y, 44, 28], title, 1, SUB);
-            let r = [264, y, 123, 28];
+        for (i, title) in ["启用", "停止", "间隔", "按住"].iter().enumerate() {
+            let y = 93 + i as i32 * 26;
+            self.left([220, y, 44, 23], title, 1, SUB);
+            let r = [264, y, 123, 23];
             self.block(r, BG, 7);
             if i < 2 {
                 let name = shortcut(a.s.controls[i]);
                 self.mid(r, &name, if name.len() > 13 { 0 } else { 1 }, BLUE);
                 self.hit(r, Button::Control(i));
             } else {
-                self.mid(r, &format!("{} ms", p.interval), 1, TEXT);
-                self.hit(r, Button::Interval(None))
+                let (v, t) = if i == 2 {
+                    (p.interval, Timing::Gap)
+                } else {
+                    (p.press_ms, Timing::Press)
+                };
+                self.mid(r, &format!("{} ms", v), 1, TEXT);
+                self.hit(r, Button::Interval(t))
             }
         }
         self.segment(
@@ -420,14 +432,66 @@ impl Canvas {
             true,
         );
     }
-    fn number(&mut self, event: bool, value: &str, selected: bool) {
+    fn diagnostics(&mut self, a: &App) {
+        self.dialog(DIAGNOSTICS, Some(Button::Dismiss));
+        self.left([43, 28, 240, 35], "本次运行诊断", 3, TEXT);
+        let d = &a.diagnostics;
+        let last = match d.last_control {
+            Some(true) => "启用",
+            Some(false) => "停止",
+            None => "未收到",
+        };
+        let sound = if !a.s.chime {
+            "已静音"
+        } else {
+            match d.sound {
+                None => "未请求",
+                Some(true) => "系统已接受",
+                Some(false) => "播放失败",
+            }
+        };
+        let rows = [
+            ("控制热键", format!("{} 次 · {}", d.controls, last)),
+            ("提示音", sound.into()),
+            (
+                "可用动作",
+                format!(
+                    "{} 项",
+                    a.profile()
+                        .rows
+                        .iter()
+                        .filter(|r| r.enabled && r.hotkey().is_some())
+                        .count()
+                ),
+            ),
+            ("启动回放", format!("{} 次", d.activations)),
+            ("系统接收首批输入", format!("{} 次", d.submitted)),
+        ];
+        for (i, (title, v)) in rows.iter().enumerate() {
+            let y = 67 + 27 * i as i32;
+            self.left([44, y, 145, 26], title, 1, SUB);
+            self.left([205, y, 160, 26], v, 1, TEXT);
+        }
+        self.block([43, 208, 318, 1], LINE, 0);
+        self.left(
+            [44, 217, 320, 32],
+            d.issue.unwrap_or(if !a.ready() {
+                "请在当前方案添加并勾选按键。"
+            } else {
+                "系统接收后，目标程序仍可能忽略输入。"
+            }),
+            0,
+            SUB,
+        );
+    }
+    fn number(&mut self, timing: Timing, value: &str, selected: bool) {
         self.dialog(NUMBER, Some(Button::Cancel));
         self.left(
             [72, 62, 215, 29],
-            if event {
-                "事件间隔"
-            } else {
-                "按键间隔"
+            match timing {
+                Timing::Event(_) => "事件间隔",
+                Timing::Press => "按住时长",
+                Timing::Gap => "按键间隔",
             },
             3,
             TEXT,
@@ -443,7 +507,9 @@ impl Canvas {
         self.mid([287, 102, 48, 40], "ms", 1, SUB);
         self.left(
             [73, 144, 252, 24],
-            if event {
+            if timing == Timing::Press {
+                "仅普通按键，0 为即时松开"
+            } else if timing != Timing::Gap {
                 "范围  0 – 60000 ms"
             } else {
                 "范围  1 – 60000 ms"
@@ -528,7 +594,12 @@ impl Canvas {
             );
             for (x, w, t, b) in [
                 (72, 99, label(e.key), Button::Replace(i)),
-                (249, 88, e.ms.to_string(), Button::Interval(Some(i))),
+                (
+                    249,
+                    88,
+                    e.ms.to_string(),
+                    Button::Interval(Timing::Event(i)),
+                ),
             ] {
                 let r = [x, y + 1, w, 22];
                 self.block(r, BG, 6);
@@ -691,9 +762,12 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         if let Some(msg) = app.warning {
             dim(bits, len);
             c.notice(msg, app.edit.is_some());
+        } else if app.show_diagnostics {
+            dim(bits, len);
+            c.diagnostics(app);
         } else if let Some((target, value)) = &app.edit {
             dim(bits, len);
-            c.number(target.is_some(), value, app.select_number);
+            c.number(*target, value, app.select_number);
         } else if let Some(mode) = app.capture
             && mode != Capture::Record
         {

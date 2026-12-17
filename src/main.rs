@@ -45,10 +45,16 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
         let previous = app.enabled;
         f(app);
         app.buttons.clear();
-        (app.s.chime && previous != app.enabled).then_some(app.enabled)
+        let acknowledge = std::mem::take(&mut app.acknowledge);
+        (app.s.chime && (acknowledge || previous != app.enabled)).then_some(app.enabled)
     });
     if let Some(on) = sound {
-        chime::play(on);
+        let ok = chime::play(on);
+        APP.with_borrow_mut(|a| {
+            if let Some(app) = a {
+                app.diagnostics.sound = Some(ok)
+            }
+        });
     }
 
     unsafe {
