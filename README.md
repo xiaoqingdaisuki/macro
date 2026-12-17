@@ -21,3 +21,13 @@
 - Rust 2024、Cargo
 - `windows-sys` 调用 Win32 和 GDI 绘制界面，使用低级键鼠钩子、可等待计时器和 `SendInput` 处理输入与回放
 - Serde 和 `serde_json` 读写本地配置
+
+## Code signing policy
+
+本项目的 Windows 发布包使用 GitHub Actions 构建；SignPath Foundation 审核通过并完成仓库配置后，签名请求由 SignPath.io 执行。
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)。
+
+- Committers and reviewers：仓库维护者及经仓库权限授予的贡献者。
+- Approvers：仓库所有者，仅批准由本仓库源代码构建的发布包。
+- Privacy policy：本程序不会向用户指定以外的网络系统传输信息。

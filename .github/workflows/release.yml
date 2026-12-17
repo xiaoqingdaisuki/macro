@@ -1,0 +1,174 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to rebuild (for example v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build-sign-release:
+    runs-on: windows-latest
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+      SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+      SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Validate release and SignPath settings
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') {
+            throw "RELEASE_TAG must be a semantic version tag such as v0.1.0."
+          }
+          if (-not (git rev-parse --verify "refs/tags/$($env:RELEASE_TAG)")) {
+            throw "The tag '$($env:RELEASE_TAG)' does not exist in the repository."
+          }
+          $manifestVersion = [regex]::Match(
+            (Get-Content -Raw Cargo.toml),
+            '(?m)^version\s*=\s*"([^"]+)"'
+          ).Groups[1].Value
+          if ($manifestVersion -ne $env:RELEASE_TAG.Substring(1)) {
+            throw "Cargo.toml version $manifestVersion does not match $($env:RELEASE_TAG.Substring(1))."
+          }
+          foreach ($name in @(
+            'SIGNPATH_ORGANIZATION_ID',
+            'SIGNPATH_PROJECT_SLUG',
+            'SIGNPATH_SIGNING_POLICY_SLUG'
+          )) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "GitHub repository variable $name is not configured."
+            }
+          }
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) {
+            throw 'GitHub repository secret SIGNPATH_API_TOKEN is not configured.'
+          }
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build unsigned executable
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path unsigned, signed, release | Out-Null
+          Copy-Item `
+            -LiteralPath 'target\x86_64-pc-windows-msvc\release\老情按键.exe' `
+            -Destination 'unsigned\LaoQingAnJian.exe'
+          if (-not (Test-Path -LiteralPath 'unsigned\LaoQingAnJian.exe')) {
+            throw 'The Rust build did not produce the expected executable.'
+          }
+
+      - name: Prepare SignPath version parameter
+        id: release-metadata
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          "release-version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned executable
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macro-unsigned-${{ github.run_id }}
+          path: unsigned\LaoQingAnJian.exe
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Submit SignPath signing request
+        id: sign
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: default
+          github-artifact-id: ${{ steps.upload-unsigned-artifact.outputs.artifact-id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+          parameters: |
+            version: ${{ toJSON(steps.release-metadata.outputs.release-version) }}
+
+      - name: Verify signature and assemble release files
+        shell: pwsh
+        run: |
+          $signedPath = Join-Path $PWD 'signed\LaoQingAnJian.exe'
+          if (-not (Test-Path -LiteralPath $signedPath)) {
+            throw 'SignPath did not return LaoQingAnJian.exe.'
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $signedPath
+          if ($signature.Status -ne 'Valid' -or $null -eq $signature.SignerCertificate) {
+            throw "Authenticode verification failed: $($signature.Status)."
+          }
+          Write-Host "Signed by: $($signature.SignerCertificate.Subject)"
+          Copy-Item -LiteralPath $signedPath -Destination 'release\老情按键.exe' -Force
+          Compress-Archive `
+            -LiteralPath 'release\老情按键.exe' `
+            -DestinationPath 'release\老情按键x64.zip' `
+            -CompressionLevel Optimal `
+            -Force
+          Get-ChildItem -LiteralPath release -File |
+            Get-FileHash -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLowerInvariant())  $($_.Path | Split-Path -Leaf)" } |
+            Set-Content -LiteralPath 'release\SHA256SUMS.txt' -Encoding ascii
+
+      - name: Upload signed workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: macro-release-${{ env.RELEASE_TAG }}
+          path: release
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag `
+              --repo $repo `
+              --verify-tag `
+              --title "老情按键 $tag" `
+              --generate-notes
+            if ($LASTEXITCODE) { throw 'GitHub Release creation failed.' }
+          } else {
+            gh release edit $tag --repo $repo --title "老情按键 $tag" --latest
+            if ($LASTEXITCODE) { throw 'GitHub Release update failed.' }
+          }
+          gh release upload $tag `
+            --repo $repo `
+            'release\老情按键.exe' `
+            'release\老情按键x64.zip' `
+            'release\SHA256SUMS.txt' `
+            --clobber
+          if ($LASTEXITCODE) { throw 'GitHub Release asset upload failed.' }
