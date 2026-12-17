@@ -452,6 +452,10 @@ impl Canvas {
         };
         let rows = [
             ("控制热键", format!("{} 次 · {}", d.controls, last)),
+            (
+                "后台启用 / 停止",
+                format!("{} 次 / {} 次", d.background[0], d.background[1]),
+            ),
             ("提示音", sound.into()),
             (
                 "可用动作",
@@ -468,7 +472,7 @@ impl Canvas {
             ("系统接收首批输入", format!("{} 次", d.submitted)),
         ];
         for (i, (title, v)) in rows.iter().enumerate() {
-            let y = 67 + 27 * i as i32;
+            let y = 61 + 24 * i as i32;
             self.left([44, y, 145, 26], title, 1, SUB);
             self.left([205, y, 160, 26], v, 1, TEXT);
         }

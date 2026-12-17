@@ -15,6 +15,7 @@ pub enum Timing {
 #[derive(Default)]
 pub struct Diagnostics {
     pub controls: u64,
+    pub background: [u64; 2],
     pub last_control: Option<bool>,
     pub activations: u64,
     pub submitted: u64,
@@ -278,7 +279,10 @@ impl App {
                         self.diagnostics.issue = self.warning
                     }
                 }
-                Notice::Enable(on) => {
+                Notice::Enable(on, background) => {
+                    if background {
+                        self.diagnostics.background[usize::from(!on)] += 1;
+                    }
                     self.diagnostics.controls += 1;
                     self.diagnostics.last_control = Some(on);
                     self.acknowledge = true;

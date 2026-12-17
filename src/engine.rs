@@ -26,7 +26,7 @@ pub enum Command {
 }
 pub enum Notice {
     Disarmed,
-    Enable(bool),
+    Enable(bool, bool),
     Progress(Event),
     Running(u64),
     Submitted,
@@ -60,7 +60,7 @@ impl Worker {
                         return;
                     }
                     if msg.message == WM_HOTKEY {
-                        if let Some(signal) = engine.hooks.hotkey(&msg) {
+                        if let Some(signal) = engine.hooks.hotkey(&msg, engine.window) {
                             engine.signal(signal)
                         }
                     } else {
@@ -426,15 +426,15 @@ impl Engine {
                     }
                 }
             }
-            Signal::Enable(on) => {
+            Signal::Enable(on, background) => {
                 if self.listen && self.capture.is_none() {
                     if self.enabled == on {
-                        self.notify(Notice::Enable(on));
+                        self.notify(Notice::Enable(on, background));
                         return;
                     }
                     self.reset();
                     self.enabled = on;
-                    self.notify(Notice::Enable(on));
+                    self.notify(Notice::Enable(on, background));
                     self.configure();
                 }
             }
@@ -532,9 +532,9 @@ mod tests {
         e.tx = tx;
         e.listen = true;
         e.signal(Signal::Trigger(0, 1));
-        e.signal(Signal::Enable(true));
+        e.signal(Signal::Enable(true, true));
         assert!(matches!(rx.try_recv(), Ok(Notice::Running(1))));
-        assert!(matches!(rx.try_recv(), Ok(Notice::Enable(true))));
+        assert!(matches!(rx.try_recv(), Ok(Notice::Enable(true, true))));
         assert!(e.play.is_some());
     }
     #[test]

@@ -16,7 +16,7 @@ pub enum Capture {
 }
 
 pub enum Signal {
-    Enable(bool),
+    Enable(bool, bool),
     Trigger(usize, usize),
     Release(Key, u8),
     Emergency,
@@ -28,6 +28,7 @@ pub enum Signal {
 struct Router {
     window: usize,
     controls: Option<[Hotkey; 2]>,
+    armed: bool,
     bindings: [Option<Hotkey>; MAX_ROWS],
     watched: [bool; 256],
     capture: Option<Capture>,
@@ -41,6 +42,7 @@ impl Default for Router {
         Self {
             window: 0,
             controls: None,
+            armed: false,
             bindings: [None; MAX_ROWS],
             watched: [false; 256],
             capture: None,
@@ -69,6 +71,7 @@ impl Router {
         }
         if down && k == F12 && mods & 5 == 5 {
             self.capture = None;
+            self.armed = false;
             self.pending.push_back(Signal::Emergency);
             self.suppressed[i] = true;
             return true;
@@ -112,11 +115,21 @@ impl Router {
             && let Some(keys) = self.controls
             && let Some(index) = keys.iter().position(|h| h.hits(k, mods))
         {
-            self.pending.push_back(Signal::Enable(index == 0));
+            // The next physical key can arrive before the worker drains this queue.
+            self.armed = index == 0;
+            self.pending.push_back(Signal::Enable(
+                self.armed,
+                foreground != 0 && foreground != self.window,
+            ));
             self.suppressed[i] = true;
             return true;
         }
-        if !down || foreground == self.window || foreground == 0 || mouse(k) && !inside {
+        if !self.armed
+            || !down
+            || foreground == self.window
+            || foreground == 0
+            || mouse(k) && !inside
+        {
             return prior;
         }
         if let Some(slot) = self
@@ -165,7 +178,23 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
             }
         }
     }
-    ROUTER.with_borrow_mut(|r| r.route(k, down, time, fg, inside))
+    let (handled, wake) = ROUTER.with_borrow_mut(|r| {
+        let empty = r.pending.is_empty();
+        let handled = r.route(k, down, time, fg, inside);
+        (handled, empty && !r.pending.is_empty())
+    });
+    // A hook is a sent callback, not a queued MSG. Explicitly wake an idle pump.
+    if wake {
+        unsafe {
+            PostThreadMessageW(
+                windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+                WM_APP,
+                0,
+                0,
+            );
+        }
+    }
+    handled
 }
 
 // These low-level callbacks run on the installing thread. Never do I/O or send
@@ -232,17 +261,21 @@ impl Hooks {
             }
         }
     }
-    pub fn hotkey(&self, msg: &MSG) -> Option<Signal> {
+    pub fn hotkey(&self, msg: &MSG, window: usize) -> Option<Signal> {
         if !msg.hwnd.is_null() {
             return None;
         }
         let i = msg.wParam.checked_sub(1)?;
         let key = self.registered?.get(i)?.key;
-        ((msg.lParam >> 16) as Key == key).then_some(Signal::Enable(i == 0))
+        if (msg.lParam >> 16) as Key != key {
+            return None;
+        }
+        let fg = unsafe { GetForegroundWindow() } as usize;
+        Some(Signal::Enable(i == 0, fg != 0 && fg != window))
     }
-    // Register only unmodified function keys while stopped. Other combinations
+    // Register only unmodified function keys. Other combinations
     // retain the physical key tracking and suppression of the low-level hooks.
-    fn register_idle(&mut self, keys: [Hotkey; 2]) -> bool {
+    fn register_controls(&mut self, keys: [Hotkey; 2]) -> bool {
         if self.registered == Some(keys) {
             return true;
         }
@@ -276,15 +309,27 @@ impl Hooks {
         listen: bool,
         capture: Option<Capture>,
     ) -> bool {
-        if !enabled && listen && capture.is_none() && self.register_idle(s.controls) {
-            self.clear_hooks();
-            ROUTER.with_borrow_mut(|r| *r = Router::default());
-            return true;
-        }
-        self.unregister();
+        // Keep the physical keyboard route installed across enable/disable.
+        // A recorded macro may emit a control key. Do not reserve that output
+        // through RegisterHotKey while playing; injected events are ignored by the hook.
         let p = &s.profiles[s.selected];
+        let may_emit_control = enabled
+            && p.rows
+                .iter()
+                .filter(|r| r.enabled)
+                .any(|r| match &r.action {
+                    Action::Tap(_) => false,
+                    Action::Macro(events) => events
+                        .iter()
+                        .any(|event| s.controls.iter().any(|c| c.key == event.key)),
+                });
+        if listen && capture.is_none() && !may_emit_control {
+            self.register_controls(s.controls);
+        } else {
+            self.unregister();
+        }
         let bindings: [Option<Hotkey>; MAX_ROWS] = std::array::from_fn(|i| {
-            if enabled && capture.is_none() {
+            if listen && capture.is_none() {
                 p.rows.get(i).filter(|r| r.enabled).and_then(Row::hotkey)
             } else {
                 None
@@ -294,7 +339,7 @@ impl Hooks {
         let keys = listen || capture.is_some();
         let pointer_needed = capture.is_some()
             || controls.is_some_and(|keys| keys.iter().any(|h| mouse(h.key)))
-            || bindings.iter().flatten().any(|h| mouse(h.key));
+            || enabled && bindings.iter().flatten().any(|h| mouse(h.key));
         if !keys || !pointer_needed {
             ROUTER.with_borrow_mut(|r| {
                 if !keys {
@@ -311,6 +356,7 @@ impl Hooks {
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
             r.controls = controls;
+            r.armed = enabled;
             r.watched = [false; 256];
             for k in [91, 92, 160, 161, 162, 163, 164, 165, F12] {
                 r.watched[k as usize] = true;
@@ -342,6 +388,7 @@ impl Hooks {
             }
         }
         if keys && self.keyboard.is_null() || pointer_needed && self.mouse.is_null() {
+            self.unregister();
             self.clear_hooks();
             return false;
         }
@@ -370,11 +417,46 @@ mod tests {
     fn mouse_binding_does_not_capture_clicks_outside_target() {
         let mut r = Router {
             window: 1,
+            armed: true,
             ..Default::default()
         };
         r.bindings[0] = Some(Hotkey { key: 1, mods: 0 });
         assert!(!r.route(1, true, 0, 2, false));
         assert!(!r.route(1, false, 0, 2, false));
+        assert!(r.pending.is_empty());
+    }
+    #[test]
+    fn background_control_and_following_press_are_queued_in_order() {
+        let mut r = Router {
+            window: 1,
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        r.bindings[0] = Some(Hotkey { key: 65, mods: 0 });
+        assert!(r.route(114, true, 0, 2, true));
+        assert!(r.route(65, true, 1, 2, true));
+        assert!(r.route(115, true, 2, 2, true));
+        assert!(r.route(65, false, 3, 2, true));
+        assert!(!r.route(65, true, 4, 2, true));
+        assert!(matches!(
+            r.pending.pop_front(),
+            Some(Signal::Enable(true, true))
+        ));
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
+        assert!(matches!(
+            r.pending.pop_front(),
+            Some(Signal::Enable(false, true))
+        ));
+    }
+    #[test]
+    fn own_window_never_receives_generated_repeats() {
+        let mut r = Router {
+            window: 1,
+            armed: true,
+            ..Default::default()
+        };
+        r.bindings[0] = Some(Hotkey { key: 65, mods: 0 });
+        assert!(!r.route(65, true, 0, 1, true));
         assert!(r.pending.is_empty());
     }
     #[test]
@@ -398,6 +480,7 @@ mod tests {
     fn trigger_repeat_and_release() {
         let mut r = Router {
             window: 1,
+            armed: true,
             ..Default::default()
         };
         r.bindings[0] = Some(Hotkey { key: 5, mods: 1 });
@@ -454,7 +537,7 @@ mod recording_tests {
             assert!(r.route(k, true, 0, 1, true));
             assert!(r.route(k, true, 1, 1, true));
             assert!(r.route(k, false, 2, 1, true));
-            assert!(matches!(r.pending.pop_front(),Some(Signal::Enable(v)) if v==on));
+            assert!(matches!(r.pending.pop_front(),Some(Signal::Enable(v,false)) if v==on));
             assert!(matches!(r.pending.pop_front(), Some(Signal::Release(_, 0))));
             assert!(r.pending.is_empty());
         }
@@ -476,20 +559,21 @@ mod recording_tests {
             lParam: 114 << 16,
             ..Default::default()
         };
-        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(true))));
+        assert!(matches!(h.hotkey(&m, 1), Some(Signal::Enable(true, _))));
         m.wParam = 0;
-        assert!(h.hotkey(&m).is_none());
+        assert!(h.hotkey(&m, 1).is_none());
         m.wParam = 2;
-        assert!(h.hotkey(&m).is_none());
+        assert!(h.hotkey(&m, 1).is_none());
         m.lParam = 115 << 16;
-        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(false))));
+        assert!(matches!(h.hotkey(&m, 1), Some(Signal::Enable(false, _))));
         h.registered = None;
-        assert!(h.hotkey(&m).is_none());
+        assert!(h.hotkey(&m, 1).is_none());
     }
     #[test]
     fn no_reserved_function_keys() {
         let mut r = Router {
             window: 1,
+            armed: true,
             ..Default::default()
         };
         for k in [113, 117, 118, 119, 120, 121, 123] {
