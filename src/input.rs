@@ -1,4 +1,5 @@
 use crate::model::*;
+pub const MARKER: usize = 0x4D43524F;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 fn extended(k: Key) -> bool {
@@ -85,6 +86,7 @@ pub fn input(k: Key, down: bool) -> INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
                 mi: MOUSEINPUT {
+                    dwExtraInfo: MARKER,
                     mouseData: data,
                     dwFlags: if down { press } else { lift },
                     ..Default::default()
@@ -107,6 +109,7 @@ pub fn input(k: Key, down: bool) -> INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
+                dwExtraInfo: MARKER,
                 wVk: if use_scan { 0 } else { vk.into() },
                 wScan: scan,
                 dwFlags: flags,

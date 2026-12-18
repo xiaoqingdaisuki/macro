@@ -9,11 +9,11 @@ pub const PAGE: usize = 5;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Timing {
     Gap,
-    Press,
     Event(usize),
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    pub report: crate::diagnostics::Report,
     pub background_stage: Option<&'static str>,
     tracking_background: bool,
     pub raw_keyboard: Option<bool>,
@@ -284,6 +284,7 @@ impl App {
                         self.diagnostics.issue = self.warning
                     }
                 }
+                Notice::Snapshot(report) => self.diagnostics.report = report,
                 Notice::RawKeyboard(active) => self.diagnostics.raw_keyboard = Some(active),
                 Notice::Enable(on, background) => {
                     self.diagnostics.tracking_background = on && background;
@@ -401,7 +402,10 @@ impl App {
             return;
         }
         match b {
-            Diagnostics => self.show_diagnostics = true,
+            Diagnostics => {
+                self.show_diagnostics = true;
+                self.worker.send(Command::Inspect);
+            }
             Link(project) => self.link = Some(project),
             Select(i) => {
                 if i == self.s.selected {
@@ -482,9 +486,6 @@ impl App {
                             Timing::Gap => {
                                 self.change(|p| p.interval = ms);
                             }
-                            Timing::Press => {
-                                self.change(|p| p.press_ms = ms);
-                            }
                         }
                     } else {
                         self.edit = Some((target, v));
@@ -513,7 +514,6 @@ impl App {
             Interval(i) => {
                 let ms = match i {
                     Timing::Gap => self.profile().interval,
-                    Timing::Press => self.profile().press_ms,
                     Timing::Event(j) => self.draft.as_ref().unwrap().events[j].ms,
                 };
                 self.edit = Some((i, ms.to_string()));

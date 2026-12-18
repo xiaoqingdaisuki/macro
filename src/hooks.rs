@@ -20,6 +20,7 @@ pub enum Signal {
     Trigger(usize, usize),
     Release(Key, u8),
     Emergency,
+    Disconnected,
     Cancel,
     Captured(Capture, Hotkey),
     Record(Key, bool, u32),
@@ -35,7 +36,9 @@ struct Router {
     physical: [bool; 256],
     last_hook: [Option<u32>; 256],
     last_control: Option<(u32, bool)>,
+    source: &'static str,
     suppressed: [bool; 256],
+    triggered: [bool; 256],
     pending: VecDeque<Signal>,
 }
 
@@ -51,7 +54,9 @@ impl Default for Router {
             physical: [false; 256],
             last_hook: [None; 256],
             last_control: None,
+            source: "键鼠钩子",
             suppressed: [false; 256],
+            triggered: [false; 256],
             pending: VecDeque::new(),
         }
     }
@@ -67,6 +72,9 @@ impl Router {
             }
         }
         self.last_control = Some((time, on));
+        if on {
+            crate::diagnostics::update(|r| r.source = self.source);
+        }
         self.armed = on;
         self.pending.push_back(Signal::Enable(on, background));
     }
@@ -83,7 +91,8 @@ impl Router {
         }
         let prior = std::mem::take(&mut self.suppressed[i]);
         let mods = self.mods();
-        if !down && (prior || modifier(k) != 0) {
+        let triggered = std::mem::take(&mut self.triggered[i]);
+        if !down && (triggered || prior || modifier(k) != 0) {
             self.pending.push_back(Signal::Release(k, mods))
         }
         if down && k == F12 && mods & 5 == 5 {
@@ -159,14 +168,15 @@ impl Router {
         } else {
             return false;
         }
-        self.suppressed[i] = true;
-        true
+        // Track release for hold mode without consuming the original input.
+        self.triggered[i] = true;
+        false
     }
 }
 
 thread_local! {static ROUTER:RefCell<Router>=RefCell::new(Router::default());}
 // Message-only window on the hook thread. No polling or UI-thread forwarding.
-pub struct RawKeyboard(HWND);
+pub struct RawKeyboard(HWND, Vec<usize>);
 impl RawKeyboard {
     pub fn new() -> Option<Self> {
         use windows_sys::Win32::UI::Input::*;
@@ -191,19 +201,36 @@ impl RawKeyboard {
             let device = RAWINPUTDEVICE {
                 usUsagePage: 1,
                 usUsage: 6,
-                dwFlags: RIDEV_INPUTSINK,
+                dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
                 hwndTarget: hwnd,
             };
             if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
                 DestroyWindow(hwnd);
                 return None;
             }
-            Some(Self(hwnd))
+            Some(Self(hwnd, Vec::new()))
         }
     }
-    pub fn read(&self, msg: &MSG) {
+    pub fn read(&mut self, msg: &MSG) {
         use windows_sys::Win32::UI::Input::*;
         if msg.hwnd != self.0 {
+            return;
+        }
+        if msg.message == WM_INPUT_DEVICE_CHANGE {
+            if msg.wParam == GIDC_REMOVAL as usize && self.1.contains(&(msg.lParam as usize)) {
+                self.1.retain(|&device| device != msg.lParam as usize);
+                ROUTER.with_borrow_mut(|r| {
+                    r.physical[8..].fill(false);
+                    r.suppressed[8..].fill(false);
+                    r.triggered[8..].fill(false);
+                    r.last_control = Some((msg.time, false));
+                    if r.armed || r.capture.is_some() {
+                        r.armed = false;
+                        r.capture = None;
+                        r.pending.push_back(Signal::Disconnected);
+                    }
+                });
+            }
             return;
         }
         let mut data = RAWINPUT::default();
@@ -226,6 +253,29 @@ impl RawKeyboard {
             return;
         }
         let key = unsafe { data.data.keyboard };
+        if key.ExtraInformation == crate::input::MARKER as u32 || key.MakeCode == 0xff {
+            return;
+        }
+        let device = data.header.hDevice;
+        if !self.1.contains(&(device as usize)) {
+            let mut bytes = size_of::<RID_DEVICE_INFO>() as u32;
+            let mut info = RID_DEVICE_INFO {
+                cbSize: bytes,
+                ..Default::default()
+            };
+            let read = unsafe {
+                GetRawInputDeviceInfoW(device, RIDI_DEVICEINFO, (&raw mut info).cast(), &mut bytes)
+            };
+            if read == u32::MAX
+                || read < size_of::<RID_DEVICE_INFO>() as u32
+                || info.dwType != RIM_TYPEKEYBOARD
+            {
+                return;
+            }
+            self.1.push(device as usize);
+            crate::diagnostics::update(|r| r.devices += 1);
+        }
+        crate::diagnostics::update(|r| r.raw += 1);
         let k = match key.VKey {
             13 if key.Flags as u32 & RI_KEY_E0 != 0 => PAD_ENTER,
             16 => {
@@ -252,9 +302,10 @@ impl RawKeyboard {
 impl Router {
     fn raw_key(&mut self, k: Key, down: bool, time: u32, foreground: impl FnOnce() -> usize) {
         let i = k as usize;
-        if self.capture.is_some()
+        let adding = self.capture == Some(Capture::Add);
+        if (!adding && (self.capture.is_some()
             || self.controls.is_none()
-            || (!self.watched[i] && !self.physical[i])
+            || (!self.watched[i] && !self.physical[i])))
             // Queued WM_INPUT may arrive after a newer sent hook callback.
             || self.last_hook[i].is_some_and(|last| last.wrapping_sub(time) < 60_000)
             || self.physical[i] == down
@@ -262,7 +313,13 @@ impl Router {
         {
             return;
         }
-        self.route(k, down, time, foreground(), true);
+        let fg = foreground();
+        if adding && fg != self.window {
+            return;
+        }
+        self.source = "Raw Input";
+        self.route(k, down, time, fg, true);
+        self.source = "键鼠钩子";
     }
 }
 impl Drop for RawKeyboard {
@@ -284,7 +341,11 @@ pub fn next() -> Option<Signal> {
     ROUTER.with_borrow_mut(|r| r.pending.pop_front())
 }
 pub fn queue_hotkey(time: u32, on: bool, background: bool) {
-    ROUTER.with_borrow_mut(|r| r.control(time, on, background));
+    ROUTER.with_borrow_mut(|r| {
+        r.source = "系统热键";
+        r.control(time, on, background);
+        r.source = "键鼠钩子";
+    });
 }
 
 fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
@@ -479,7 +540,8 @@ impl Hooks {
                 if !pointer_needed {
                     for i in [1, 2, 4, 5, 6] {
                         r.physical[i] = false;
-                        r.suppressed[i] = false
+                        r.suppressed[i] = false;
+                        r.triggered[i] = false;
                     }
                 }
             });
@@ -565,9 +627,9 @@ mod tests {
         };
         r.bindings[0] = Some(Hotkey { key: 65, mods: 0 });
         assert!(r.route(114, true, 0, 2, true));
-        assert!(r.route(65, true, 1, 2, true));
+        assert!(!r.route(65, true, 1, 2, true));
         assert!(r.route(115, true, 2, 2, true));
-        assert!(r.route(65, false, 3, 2, true));
+        assert!(!r.route(65, false, 3, 2, true));
         assert!(!r.route(65, true, 4, 2, true));
         assert!(matches!(
             r.pending.pop_front(),
@@ -578,6 +640,28 @@ mod tests {
             r.pending.pop_front(),
             Some(Signal::Enable(false, true))
         ));
+    }
+    #[test]
+    fn add_accepts_unwatched_digits_once_from_either_keyboard_path() {
+        for k in (49..=53).chain(97..=101) {
+            for hook_first in [true, false] {
+                let mut r = Router {
+                    window: 1,
+                    capture: Some(Capture::Add),
+                    ..Default::default()
+                };
+                r.raw_key(k, true, 1, || 2);
+                assert!(r.pending.is_empty());
+                if hook_first {
+                    r.route(k, true, 2, 1, true);
+                }
+                r.raw_key(k, true, 2, || 1);
+                assert!(
+                    matches!(r.pending.pop_front(), Some(Signal::Captured(Capture::Add, h)) if h.key == k && h.mods == 0)
+                );
+                assert!(r.pending.is_empty());
+            }
+        }
     }
     #[test]
     fn hotkey_and_raw_input_cannot_restart_after_stop() {
@@ -672,6 +756,24 @@ mod tests {
         ));
     }
     #[test]
+    fn physical_digit_passes_through_while_hold_release_is_tracked() {
+        let mut r = Router {
+            window: 1,
+            armed: true,
+            ..Default::default()
+        };
+        r.bindings[0] = Some(Hotkey { key: 49, mods: 0 });
+        for down in [true, true, false] {
+            assert!(!r.route(49, down, 1, 2, true));
+        }
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
+        assert!(matches!(
+            r.pending.pop_front(),
+            Some(Signal::Release(49, 0))
+        ));
+        assert!(r.pending.is_empty());
+    }
+    #[test]
     fn trigger_repeat_and_release() {
         let mut r = Router {
             window: 1,
@@ -680,9 +782,9 @@ mod tests {
         };
         r.bindings[0] = Some(Hotkey { key: 5, mods: 1 });
         assert!(!r.route(162, true, 0, 2, false));
-        assert!(r.route(5, true, 0, 2, true));
-        assert!(r.route(5, true, 0, 2, true));
-        assert!(r.route(5, false, 0, 1, false));
+        assert!(!r.route(5, true, 0, 2, true));
+        assert!(!r.route(5, true, 0, 2, true));
+        assert!(!r.route(5, false, 0, 1, false));
         assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
         assert!(matches!(r.pending.pop_front(), Some(Signal::Release(5, 1))));
         assert!(r.pending.is_empty());

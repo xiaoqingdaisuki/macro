@@ -62,8 +62,6 @@ pub struct Profile {
     pub hold: bool,
     pub simultaneous: bool,
     pub interval: u32,
-    #[serde(default = "default_press_ms")]
-    pub press_ms: u32,
     pub rows: Vec<Row>,
 }
 
@@ -85,9 +83,6 @@ pub struct Settings {
     #[serde(default)]
     pub selected: usize,
 }
-fn default_press_ms() -> u32 {
-    5
-}
 fn default_chime() -> bool {
     true
 }
@@ -103,7 +98,6 @@ impl Default for Settings {
                 hold: false,
                 simultaneous: true,
                 interval: 5,
-                press_ms: default_press_ms(),
                 rows: vec![],
             }),
             selected: 0,
@@ -129,8 +123,7 @@ impl Settings {
             }
         }
         for p in &self.profiles {
-            if !(1..=MAX_MS).contains(&p.interval) || p.press_ms > MAX_MS || p.rows.len() > MAX_ROWS
-            {
+            if !(1..=MAX_MS).contains(&p.interval) || p.rows.len() > MAX_ROWS {
                 return Err("执行参数无效");
             }
             let mut used = Vec::new();
@@ -303,9 +296,7 @@ pub fn compile(p: &Profile, mask: u64) -> Sequence {
             }
             Action::Tap(k) => {
                 seq.edges.push((*k, true));
-                if p.press_ms > 0 {
-                    seq.finish_step(p.press_ms)
-                }
+                seq.finish_step(p.interval);
                 seq.edges.push((*k, false));
                 seq.finish_step(p.interval);
             }
@@ -325,9 +316,7 @@ pub fn compile(p: &Profile, mask: u64) -> Sequence {
     if count > 0 {
         seq.edges.reserve(count * 2);
         seq.edges.extend(chord[..count].iter().map(|&k| (k, true)));
-        if p.press_ms > 0 {
-            seq.finish_step(p.press_ms)
-        }
+        seq.finish_step(p.interval);
         seq.edges
             .extend(chord[..count].iter().rev().map(|&k| (k, false)));
         seq.finish_step(p.interval);
@@ -395,7 +384,7 @@ mod tests {
         assert!(
             s.profiles
                 .iter()
-                .all(|p| !p.hold && p.simultaneous && p.interval == 5 && p.press_ms == 5)
+                .all(|p| !p.hold && p.simultaneous && p.interval == 5)
         );
         assert_eq!(s.controls.map(|h| h.key), [114, 115]);
         s.profiles[3].rows.push(Row {
@@ -410,7 +399,7 @@ mod tests {
         assert!(s.validate().is_err());
     }
     #[test]
-    fn optional_hold_separates_press_and_release() {
+    fn interval_controls_both_press_and_release() {
         let mut p = Settings::default().profiles[0].clone();
         p.rows = [65, 66]
             .map(|k| Row {
@@ -419,15 +408,16 @@ mod tests {
                 action: Action::Tap(k),
             })
             .to_vec();
-        p.press_ms = 30;
+        p.interval = 30;
         let seq = compile(&p, 3);
+        assert!(seq.steps.iter().all(|s| s.gap == 30));
         assert_eq!(&seq.edges[seq.bounds(0)], &[(65, true), (66, true)]);
         assert_eq!(&seq.edges[seq.bounds(1)], &[(66, false), (65, false)]);
         p.simultaneous = false;
         let seq = compile(&p, 3);
         assert_eq!(
             seq.steps.iter().map(|s| s.gap).collect::<Vec<_>>(),
-            [30, 5, 30, 5]
+            [30, 30, 30, 30]
         );
     }
     #[test]
@@ -442,8 +432,6 @@ mod tests {
             .to_vec();
         p.simultaneous = false;
         assert_eq!(compile(&p, u64::MAX).steps.len(), 4);
-        p.press_ms = 0;
-        assert_eq!(compile(&p, u64::MAX).steps.len(), 2);
         p.simultaneous = true;
         assert_eq!(
             compile(&p, u64::MAX).edges,

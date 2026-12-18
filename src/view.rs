@@ -364,23 +364,18 @@ impl Canvas {
     fn parameters(&mut self, a: &App) {
         let p = a.profile();
         self.block([207, 86, 191, 190], WHITE, 12);
-        for (i, title) in ["启用", "停止", "间隔", "按住"].iter().enumerate() {
-            let y = 93 + i as i32 * 26;
-            self.left([220, y, 44, 23], title, 1, SUB);
-            let r = [264, y, 123, 23];
+        for (i, title) in ["启用", "停止", "间隔"].iter().enumerate() {
+            let y = 95 + i as i32 * 35;
+            self.left([220, y, 44, 28], title, 1, SUB);
+            let r = [264, y, 123, 28];
             self.block(r, BG, 7);
             if i < 2 {
                 let name = shortcut(a.s.controls[i]);
                 self.mid(r, &name, if name.len() > 13 { 0 } else { 1 }, BLUE);
                 self.hit(r, Button::Control(i));
             } else {
-                let (v, t) = if i == 2 {
-                    (p.interval, Timing::Gap)
-                } else {
-                    (p.press_ms, Timing::Press)
-                };
-                self.mid(r, &format!("{} ms", v), 1, TEXT);
-                self.hit(r, Button::Interval(t))
+                self.mid(r, &format!("{} ms", p.interval), 1, TEXT);
+                self.hit(r, Button::Interval(Timing::Gap))
             }
         }
         self.segment(
@@ -436,6 +431,7 @@ impl Canvas {
         self.dialog(DIAGNOSTICS, Some(Button::Dismiss));
         self.left([43, 28, 240, 35], "本次运行诊断", 3, TEXT);
         let d = &a.diagnostics;
+        let report = &d.report;
         let last = match d.last_control {
             Some(true) => "启用",
             Some(false) => "停止",
@@ -452,34 +448,44 @@ impl Canvas {
         };
         let rows = [
             (
-                "Raw Input",
+                "最近前台目标",
+                if report.target.is_empty() {
+                    "未获取".into()
+                } else {
+                    report.target.clone()
+                },
+            ),
+            (
+                "键盘设备 / 事件",
                 match d.raw_keyboard {
-                    Some(true) => "已注册",
-                    Some(false) => "注册失败",
-                    None => "等待初始化",
-                }
-                .into(),
+                    Some(true) => format!("{} / {} · Raw Input", report.devices, report.raw),
+                    Some(false) => "Raw Input 注册失败".into(),
+                    None => "等待初始化".into(),
+                },
             ),
-            ("控制热键", format!("{} 次 · {}", d.controls, last)),
             (
-                "后台启用 / 停止",
-                format!("{} 次 / {} 次", d.background[0], d.background[1]),
-            ),
-            ("提示音", sound.into()),
-            (
-                "可用动作",
+                "启用来源 / 提示音",
                 format!(
-                    "{} 项",
-                    a.profile()
-                        .rows
-                        .iter()
-                        .filter(|r| r.enabled && r.hotkey().is_some())
-                        .count()
+                    "{} / {}",
+                    if report.source.is_empty() {
+                        "未收到"
+                    } else {
+                        report.source
+                    },
+                    sound
                 ),
             ),
             (
-                "回放 / 系统接收",
-                format!("{} 次 / {} 次", d.activations, d.submitted),
+                "后台启用 / 停止",
+                format!("{} / {} · 最近{}", d.background[0], d.background[1], last),
+            ),
+            (
+                "执行键 / 回放",
+                format!("{} / {}", report.triggers, d.activations),
+            ),
+            (
+                "输入成功 / 失败",
+                format!("{} / {}", report.accepted, report.rejected),
             ),
             (
                 "最近后台启用",
@@ -488,13 +494,15 @@ impl Canvas {
         ];
         for (i, (title, v)) in rows.iter().enumerate() {
             let y = 59 + 21 * i as i32;
-            self.left([44, y, 145, 26], title, 1, SUB);
-            self.left([205, y, 160, 26], v, 1, TEXT);
+            self.left([44, y, 137, 26], title, 1, SUB);
+            self.left([181, y, 184, 26], v, 1, TEXT);
         }
         self.block([43, 208, 318, 1], LINE, 0);
         self.left(
             [44, 217, 320, 32],
-            d.issue.unwrap_or(if !a.ready() {
+            d.issue.unwrap_or(if !report.stop.is_empty() {
+                report.stop
+            } else if !a.ready() {
                 "请在当前方案添加并勾选按键。"
             } else {
                 "系统接收后，目标程序仍可能忽略输入。"
@@ -509,7 +517,6 @@ impl Canvas {
             [72, 62, 215, 29],
             match timing {
                 Timing::Event(_) => "事件间隔",
-                Timing::Press => "按住时长",
                 Timing::Gap => "按键间隔",
             },
             3,
@@ -526,9 +533,7 @@ impl Canvas {
         self.mid([287, 102, 48, 40], "ms", 1, SUB);
         self.left(
             [73, 144, 252, 24],
-            if timing == Timing::Press {
-                "仅普通按键，0 为即时松开"
-            } else if timing != Timing::Gap {
+            if timing != Timing::Gap {
                 "范围  0 – 60000 ms"
             } else {
                 "范围  1 – 60000 ms"

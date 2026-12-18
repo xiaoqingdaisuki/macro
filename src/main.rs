@@ -2,6 +2,7 @@
 mod app;
 mod chime;
 mod config;
+mod diagnostics;
 mod engine;
 mod hooks;
 mod input;
@@ -163,6 +164,43 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 });
                 return 0;
             }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+            | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP
+                if APP.with_borrow(|a| {
+                    a.as_ref().is_some_and(|app| {
+                        app.capture == Some(hooks::Capture::Record)
+                            && (!matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP)
+                                || view::in_pad(
+                                    hooks::Capture::Record,
+                                    (l as i16 as i32) * 96 / app.dpi,
+                                    ((l >> 16) as i16 as i32) * 96 / app.dpi,
+                                ))
+                    })
+                }) && GetForegroundWindow() == hwnd =>
+            {
+                let key = match msg {
+                    WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+                    WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+                    WM_MBUTTONDOWN | WM_MBUTTONUP => 4,
+                    _ => 4 + ((w >> 16) & 3) as u8,
+                };
+                let down = matches!(
+                    msg,
+                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                );
+                APP.with_borrow(|a| {
+                    if let Some(app) = a {
+                        app.worker.send(engine::Command::WindowKey(
+                            hooks::Capture::Record,
+                            key,
+                            down,
+                            0,
+                            GetMessageTime() as u32,
+                        ));
+                    }
+                });
+                return 1;
+            }
             WM_LBUTTONDOWN => {
                 PRESSED.set(hit(l as i16 as i32, (l >> 16) as i16 as i32));
                 return 0;
@@ -186,6 +224,52 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 };
                 SetCursor(LoadCursorW(null_mut(), id));
                 return 1;
+            }
+            WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+                if w < 255
+                    && APP.with_borrow(|a| a.as_ref().is_some_and(|app| app.capture.is_some())) =>
+            {
+                // Foreground fallback when the global keyboard hook misses a press.
+                let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
+                if (!down || l & (1 << 30) == 0) && GetForegroundWindow() == hwnd {
+                    let key = match w {
+                        13 if l & (1 << 24) != 0 => model::PAD_ENTER,
+                        16 => {
+                            if (l >> 16) & 255 == 54 {
+                                161
+                            } else {
+                                160
+                            }
+                        }
+                        17 => 162 + ((l >> 24) & 1) as u8,
+                        18 => 164 + ((l >> 24) & 1) as u8,
+                        _ => w as u8,
+                    };
+                    APP.with_borrow(|a| {
+                        if let Some(app) = a
+                            && let Some(mode) = app.capture
+                        {
+                            if mode == hooks::Capture::Add {
+                                if down {
+                                    app.worker.send(engine::Command::AddKey(key));
+                                }
+                            } else {
+                                let mods = [160, 161, 162, 163, 164, 165, 91, 92]
+                                    .into_iter()
+                                    .filter(|&vk| GetKeyState(vk as i32) < 0)
+                                    .fold(0, |m, vk| m | model::modifier(vk));
+                                app.worker.send(engine::Command::WindowKey(
+                                    mode,
+                                    key,
+                                    down,
+                                    mods,
+                                    GetMessageTime() as u32,
+                                ));
+                            }
+                        }
+                    });
+                }
+                return 0;
             }
             WM_KEYDOWN if w == 9 => {
                 let dirty = APP.with_borrow_mut(|a| {

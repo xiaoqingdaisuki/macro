@@ -18,6 +18,9 @@ windows-sys = { version = "0.101", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+embed-manifest = "1"
+
 [profile.release]
 opt-level = "z"
 lto = true
