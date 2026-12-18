@@ -13,6 +13,7 @@ pub enum Timing {
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    pub backend: crate::hid::Status,
     pub session_ready: bool,
     pub report: crate::diagnostics::Report,
     pub background_stage: Option<&'static str>,
@@ -289,6 +290,7 @@ impl App {
                     }
                 }
                 Notice::Snapshot(report) => self.diagnostics.report = report,
+                Notice::Backend(status) => self.diagnostics.backend = status,
                 Notice::RawKeyboard(active) => self.diagnostics.raw_keyboard = Some(active),
                 Notice::Enable(on, background) => {
                     self.diagnostics.tracking_background = on && background;
@@ -319,7 +321,7 @@ impl App {
                 Notice::Submitted => {
                     self.diagnostics.submitted += 1;
                     if self.diagnostics.tracking_background {
-                        self.diagnostics.background_stage = Some("Windows 已接收");
+                        self.diagnostics.background_stage = Some("已提交回放");
                     }
                 }
                 Notice::Idle(msg) => {

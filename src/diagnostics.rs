@@ -16,6 +16,7 @@ pub struct Report {
     pub devices: u32,
     pub triggers: u64,
     pub accepted: u64,
+    pub system: u64,
     pub rejected: u64,
     pub duplicates: u64,
     pub recoveries: u64,
@@ -81,7 +82,7 @@ impl Report {
         };
         let code = if a != 0 { a } else { b };
         Some(if code == ERROR_HOTKEY_ALREADY_REGISTERED {
-            format!("{which}热键被占用，已保留钩子监听")
+            format!("{which}热键被占用，已保留按键监听")
         } else {
             format!("{which}热键注册失败 · Windows {code}")
         })

@@ -7,7 +7,7 @@ pub(super) fn take_fault() -> bool {
     FAULT.replace(false)
 }
 
-pub(super) fn send(events: &[INPUT]) -> usize {
+fn system_send(events: &[INPUT]) -> usize {
     #[cfg(not(test))]
     let n = unsafe {
         SetLastError(0);
@@ -25,14 +25,42 @@ pub(super) fn send(events: &[INPUT]) -> usize {
             r.input_error = failure;
         }
         r.accepted += n as u64;
+        r.system += n as u64;
         r.rejected += (events.len() - n) as u64;
     });
     n
 }
 
+pub(super) fn send(driver: Option<&hid::Shared>, edges: &[(Key, bool)], native: &[INPUT]) -> usize {
+    let Some(driver) = driver else {
+        return system_send(native);
+    };
+    let mut total = 0;
+    while total < edges.len() {
+        let rest = &edges[total..];
+        let count = if driver.borrow().supports(rest[0].0) {
+            let sent = driver.borrow_mut().submit(rest);
+            update(|r| {
+                r.accepted += sent as u64;
+                if sent == 0 {
+                    r.rejected += rest.len() as u64;
+                }
+            });
+            sent
+        } else {
+            system_send(&native[total..=total])
+        };
+        if count == 0 {
+            break;
+        }
+        total += count;
+    }
+    total
+}
+
 // Retry only outstanding releases, never a down or an already accepted up.
 // Three bounded passes, no delayed input after the next session starts.
-pub(super) fn release(held: &mut [Key]) {
+pub(super) fn release(driver: Option<&hid::Shared>, held: &mut [Key]) {
     let mut pending = held.len();
     for _ in 0..3 {
         if pending == 0 {
@@ -41,7 +69,7 @@ pub(super) fn release(held: &mut [Key]) {
         let mut failed = 0;
         for i in (0..pending).rev() {
             let k = held[i];
-            if send(&[input(k, false)]) == 0 {
+            if send(driver, &[(k, false)], &[input(k, false)]) == 0 {
                 failed += 1;
                 held[pending - failed] = k;
             }

@@ -144,7 +144,7 @@ fn replace(file: &Path, data: &[u8]) -> io::Result<()> {
         if unsafe {
             MoveFileExW(
                 wide(&tmp).as_ptr(),
-                wide(&file).as_ptr(),
+                wide(file).as_ptr(),
                 MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         } == 0

@@ -4,6 +4,7 @@ mod chime;
 mod config;
 mod diagnostics;
 mod engine;
+mod hid;
 mod hooks;
 mod input;
 mod model;

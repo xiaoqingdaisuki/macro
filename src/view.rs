@@ -226,6 +226,12 @@ impl Canvas {
             self.mid(r, s, 1, if on { WHITE } else { SUB });
             self.hit(r, Button::Select(i));
         }
+        let (mode, color) = match a.diagnostics.backend {
+            crate::hid::Status::Starting => ("准备中", SUB),
+            crate::hid::Status::Active => ("HID", BLUE),
+            crate::hid::Status::System(_) => ("系统", 0xb76b04),
+        };
+        self.mid([254, 48, 42, 32], mode, 0, color);
         self.mid(
             [296, 48, 61, 32],
             if !a.enabled {
@@ -407,6 +413,11 @@ impl Canvas {
             );
         }
         let fault = report.fault();
+        let (backend, reason) = match d.backend {
+            crate::hid::Status::Starting => ("系统 · HID 准备中", None),
+            crate::hid::Status::Active => ("HIDMaestro", None),
+            crate::hid::Status::System(why) => ("系统输入", Some(why)),
+        };
         let last = match d.last_control {
             Some(true) => "启用",
             Some(false) => "停止",
@@ -459,9 +470,15 @@ impl Canvas {
                 format!("{} / {}", report.triggers, d.activations),
             ),
             (
-                "系统接收 / 失败",
-                format!("{} / {}", report.accepted, report.rejected),
+                "HID / 系统 / 失败",
+                format!(
+                    "{} / {} / {}",
+                    report.accepted - report.system,
+                    report.system,
+                    report.rejected
+                ),
             ),
+            ("输出通道", backend.into()),
             (
                 "去重 / 松键失败 / 恢复",
                 format!(
@@ -471,23 +488,27 @@ impl Canvas {
             ),
         ];
         for (i, (title, v)) in rows.iter().enumerate() {
-            let y = 59 + 21 * i as i32;
+            let y = 58 + 18 * i as i32;
             self.left([44, y, 137, 26], title, 1, SUB);
             self.left([181, y, 184, 26], v, 1, TEXT);
         }
         self.block([43, 208, 318, 1], LINE, 0);
         self.left(
             [44, 217, 320, 32],
-            fault.as_deref().or(d.issue).unwrap_or(if !d.session_ready {
-                "锁屏通知不可用，请在锁屏前停用"
-            } else if !report.stop.is_empty() {
-                report.stop
-            } else if !a.ready() {
-                "请在当前方案添加并勾选按键。"
-            } else {
-                d.background_stage
-                    .unwrap_or("系统接收后，目标程序仍可能忽略输入。")
-            }),
+            fault
+                .as_deref()
+                .or(d.issue)
+                .or(reason)
+                .unwrap_or(if !d.session_ready {
+                    "锁屏通知不可用，请在锁屏前停用"
+                } else if !report.stop.is_empty() {
+                    report.stop
+                } else if !a.ready() {
+                    "请在当前方案添加并勾选按键。"
+                } else {
+                    d.background_stage
+                        .unwrap_or("系统接收后，目标程序仍可能忽略输入。")
+                }),
             0,
             SUB,
         );
