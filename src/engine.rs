@@ -25,6 +25,7 @@ pub enum Command {
     Quit,
 }
 pub enum Notice {
+    RawKeyboard(bool),
     Disarmed,
     Enable(bool, bool),
     Progress(Event),
@@ -53,6 +54,8 @@ impl Worker {
             PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
             let _ = ready.send(GetCurrentThreadId());
             let mut engine = Engine::new(window, notices);
+            let raw = hooks::RawKeyboard::new();
+            engine.notify(Notice::RawKeyboard(raw.is_some()));
             let mut timer = Timer::new();
             loop {
                 while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -60,10 +63,17 @@ impl Worker {
                         return;
                     }
                     if msg.message == WM_HOTKEY {
-                        if let Some(signal) = engine.hooks.hotkey(&msg, engine.window) {
-                            engine.signal(signal)
+                        if let Some(Signal::Enable(on, background)) =
+                            engine.hooks.hotkey(&msg, engine.window)
+                        {
+                            hooks::queue_hotkey(msg.time, on, background)
                         }
                     } else {
+                        if msg.message == WM_INPUT
+                            && let Some(keyboard) = &raw
+                        {
+                            keyboard.read(&msg);
+                        }
                         DispatchMessageW(&msg);
                     }
                 }

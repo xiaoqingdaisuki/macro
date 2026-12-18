@@ -451,6 +451,15 @@ impl Canvas {
             }
         };
         let rows = [
+            (
+                "Raw Input",
+                match d.raw_keyboard {
+                    Some(true) => "已注册",
+                    Some(false) => "注册失败",
+                    None => "等待初始化",
+                }
+                .into(),
+            ),
             ("控制热键", format!("{} 次 · {}", d.controls, last)),
             (
                 "后台启用 / 停止",
@@ -468,11 +477,17 @@ impl Canvas {
                         .count()
                 ),
             ),
-            ("启动回放", format!("{} 次", d.activations)),
-            ("系统接收首批输入", format!("{} 次", d.submitted)),
+            (
+                "回放 / 系统接收",
+                format!("{} 次 / {} 次", d.activations, d.submitted),
+            ),
+            (
+                "最近后台启用",
+                d.background_stage.unwrap_or("未收到启用键").into(),
+            ),
         ];
         for (i, (title, v)) in rows.iter().enumerate() {
-            let y = 61 + 24 * i as i32;
+            let y = 59 + 21 * i as i32;
             self.left([44, y, 145, 26], title, 1, SUB);
             self.left([205, y, 160, 26], v, 1, TEXT);
         }

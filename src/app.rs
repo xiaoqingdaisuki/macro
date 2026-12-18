@@ -14,6 +14,9 @@ pub enum Timing {
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    pub background_stage: Option<&'static str>,
+    tracking_background: bool,
+    pub raw_keyboard: Option<bool>,
     pub controls: u64,
     pub background: [u64; 2],
     pub last_control: Option<bool>,
@@ -165,6 +168,7 @@ impl App {
         &self.s.profiles[self.s.selected]
     }
     fn sync(&mut self) {
+        self.diagnostics.tracking_background = false;
         self.running = 0;
         self.worker.send(Command::Apply(
             self.s.clone(),
@@ -265,6 +269,7 @@ impl App {
         while let Ok(n) = self.worker.rx.try_recv() {
             match n {
                 Notice::Disarmed | Notice::Failed => {
+                    self.diagnostics.tracking_background = false;
                     self.enabled = false;
                     self.running = 0;
                     self.capture = None;
@@ -279,7 +284,12 @@ impl App {
                         self.diagnostics.issue = self.warning
                     }
                 }
+                Notice::RawKeyboard(active) => self.diagnostics.raw_keyboard = Some(active),
                 Notice::Enable(on, background) => {
+                    self.diagnostics.tracking_background = on && background;
+                    if self.diagnostics.tracking_background {
+                        self.diagnostics.background_stage = Some("已启用，等待执行键");
+                    }
                     if background {
                         self.diagnostics.background[usize::from(!on)] += 1;
                     }
@@ -294,11 +304,19 @@ impl App {
                     self.running = 0;
                 }
                 Notice::Running(mask) => {
+                    if self.diagnostics.tracking_background {
+                        self.diagnostics.background_stage = Some("收到执行键");
+                    }
                     self.running = mask;
                     self.diagnostics.activations += 1;
                     self.diagnostics.issue = None;
                 }
-                Notice::Submitted => self.diagnostics.submitted += 1,
+                Notice::Submitted => {
+                    self.diagnostics.submitted += 1;
+                    if self.diagnostics.tracking_background {
+                        self.diagnostics.background_stage = Some("Windows 已接收");
+                    }
+                }
                 Notice::Idle(msg) => {
                     self.running = 0;
                     self.pending = None;

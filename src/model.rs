@@ -62,7 +62,7 @@ pub struct Profile {
     pub hold: bool,
     pub simultaneous: bool,
     pub interval: u32,
-    #[serde(default)]
+    #[serde(default = "default_press_ms")]
     pub press_ms: u32,
     pub rows: Vec<Row>,
 }
@@ -85,6 +85,9 @@ pub struct Settings {
     #[serde(default)]
     pub selected: usize,
 }
+fn default_press_ms() -> u32 {
+    5
+}
 fn default_chime() -> bool {
     true
 }
@@ -100,7 +103,7 @@ impl Default for Settings {
                 hold: false,
                 simultaneous: true,
                 interval: 5,
-                press_ms: 0,
+                press_ms: default_press_ms(),
                 rows: vec![],
             }),
             selected: 0,
@@ -392,7 +395,7 @@ mod tests {
         assert!(
             s.profiles
                 .iter()
-                .all(|p| !p.hold && p.simultaneous && p.interval == 5)
+                .all(|p| !p.hold && p.simultaneous && p.interval == 5 && p.press_ms == 5)
         );
         assert_eq!(s.controls.map(|h| h.key), [114, 115]);
         s.profiles[3].rows.push(Row {
@@ -438,6 +441,8 @@ mod tests {
             })
             .to_vec();
         p.simultaneous = false;
+        assert_eq!(compile(&p, u64::MAX).steps.len(), 4);
+        p.press_ms = 0;
         assert_eq!(compile(&p, u64::MAX).steps.len(), 2);
         p.simultaneous = true;
         assert_eq!(
