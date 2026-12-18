@@ -161,9 +161,19 @@ impl Timer {
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                 TIMER_ALL_ACCESS,
             );
-            if h.is_null() {
+            let precise = !h.is_null();
+            if !precise {
                 h = CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS)
             }
+            update(|r| {
+                r.timer = if precise {
+                    "高精度"
+                } else if h.is_null() {
+                    "超时等待"
+                } else {
+                    "标准计时"
+                }
+            });
             Self(h, None)
         }
     }
@@ -182,6 +192,7 @@ impl Timer {
                 self.1 = Some(due);
                 count = 1;
             } else {
+                self.1 = None;
                 timeout = d.as_millis() as u32 + 1
             }
         } else if self.1.take().is_some() {
@@ -553,6 +564,30 @@ impl Engine {
         Some(next.min(check))
     }
     fn tick(&mut self) {
+        if let Some(run) = self.play.as_mut()
+            && Instant::now() >= run.check_at
+        {
+            let profile = &self.settings.profiles[self.settings.selected];
+            let mut pending = run.mask;
+            let mut lost = None;
+            while pending != 0 {
+                let i = pending.trailing_zeros() as usize;
+                pending &= pending - 1;
+                let row = &profile.rows[i];
+                if let Some(h) = row.hotkey()
+                    && run.can_check(h.key)
+                    && let Some(s) = hooks::reconcile(h.key)
+                {
+                    lost = Some(s);
+                    break;
+                }
+            }
+            // Avoid sampling the same phase of a 5 ms cycle every time.
+            run.check_at = Instant::now() + Duration::from_millis(101);
+            if let Some(s) = lost {
+                self.signal(s);
+            }
+        }
         if let Some(run) = self.play.as_mut() {
             let fg = unsafe { GetForegroundWindow() } as usize;
             if fg != run.target {

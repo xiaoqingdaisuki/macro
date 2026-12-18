@@ -395,9 +395,18 @@ impl Canvas {
     }
     fn diagnostics(&mut self, a: &App) {
         self.dialog(DIAGNOSTICS, Some(Button::Dismiss));
-        self.left([43, 28, 240, 35], "本次运行诊断", 3, TEXT);
+        self.left([43, 28, 148, 35], "本次运行诊断", 3, TEXT);
         let d = &a.diagnostics;
         let report = &d.report;
+        if report.build != 0 {
+            self.left(
+                [190, 28, 148, 35],
+                &format!("Win {} · {}", report.build, report.timer),
+                0,
+                SUB,
+            );
+        }
+        let fault = report.fault();
         let last = match d.last_control {
             Some(true) => "启用",
             Some(false) => "停止",
@@ -469,7 +478,9 @@ impl Canvas {
         self.block([43, 208, 318, 1], LINE, 0);
         self.left(
             [44, 217, 320, 32],
-            d.issue.unwrap_or(if !report.stop.is_empty() {
+            fault.as_deref().or(d.issue).unwrap_or(if !d.session_ready {
+                "锁屏通知不可用，请在锁屏前停用"
+            } else if !report.stop.is_empty() {
                 report.stop
             } else if !a.ready() {
                 "请在当前方案添加并勾选按键。"

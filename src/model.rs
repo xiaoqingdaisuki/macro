@@ -212,6 +212,12 @@ impl Recorder {
         if self.held.contains(&key) == down {
             return true;
         }
+        // Window fallback messages may arrive after a newer hook event.
+        let time = if self.start.is_some() && (time.wrapping_sub(self.last) as i32) < 0 {
+            self.last
+        } else {
+            time
+        };
         // A resumed segment starts one configured interval after the previous one.
         if self.start.is_none() {
             self.last = time.wrapping_sub(self.gap);
@@ -456,6 +462,22 @@ mod tests {
         assert_eq!(
             compile(&p, u64::MAX).edges,
             [(65, true), (67, true), (67, false), (65, false)]
+        );
+    }
+    #[test]
+    fn delayed_record_event_does_not_wrap_to_huge_gap() {
+        let mut r = Recorder::default();
+        for (k, down, t) in [
+            (49, true, 10),
+            (50, true, 30),
+            (49, false, 29),
+            (50, false, 40),
+        ] {
+            assert!(r.push(k, down, t));
+        }
+        assert_eq!(
+            r.events.iter().map(|e| e.ms).collect::<Vec<_>>(),
+            [0, 20, 0, 10]
         );
     }
     #[test]

@@ -5,6 +5,7 @@ pub(super) struct Plan {
     virtual_digits: bool,
     pub(super) mask: u64,
     native: Vec<INPUT>,
+    emits: [bool; 256],
     macro_sequence: bool,
     chord: bool,
     pub(super) seq: Sequence,
@@ -21,6 +22,10 @@ impl Plan {
     }
     pub(super) fn new(p: &Profile, mask: u64, pid: u32, virtual_digits: bool) -> Self {
         let seq = compile(p, mask);
+        let mut emits = [false; 256];
+        for &(key, _) in &seq.edges {
+            emits[key as usize] = true;
+        }
         let macro_sequence = p
             .rows
             .iter()
@@ -34,6 +39,7 @@ impl Plan {
         Self {
             mask,
             native,
+            emits,
             seq,
             pid,
             virtual_digits,
@@ -54,6 +60,7 @@ pub(super) struct Playback {
     inherited: bool,
     pub(super) held_len: usize,
     pub(super) submitted: bool,
+    pub(super) check_at: Instant,
 }
 impl Playback {
     pub(super) fn new(plan: Rc<Plan>, target: usize) -> Self {
@@ -68,6 +75,7 @@ impl Playback {
             inherited: false,
             held_len: 0,
             submitted: false,
+            check_at: Instant::now() + Duration::from_millis(100),
         }
     }
     // A changed chord retains common down keys. Only removed keys belong to
@@ -159,6 +167,9 @@ impl Playback {
         }
         self.cursor = (self.cursor + 1) % seq.steps.len();
         true
+    }
+    pub(super) fn can_check(&self, k: Key) -> bool {
+        !self.plan.emits[k as usize] || self.held[..self.held_len].contains(&k)
     }
     pub(super) fn pointer_outside(&self) -> bool {
         if !self.plan.seq.steps[self.cursor].mouse_down {

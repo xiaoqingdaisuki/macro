@@ -41,6 +41,7 @@ struct Router {
     source: &'static str,
     suppressed: [bool; 256],
     triggered: [bool; 256],
+    suspect_up: [bool; 256],
     pending: VecDeque<Signal>,
 }
 
@@ -60,6 +61,7 @@ impl Default for Router {
             source: "键鼠钩子",
             suppressed: [false; 256],
             triggered: [false; 256],
+            suspect_up: [false; 256],
             pending: VecDeque::new(),
         }
     }
@@ -97,6 +99,7 @@ impl Router {
             return self.suppressed[i];
         }
         let prior = std::mem::take(&mut self.suppressed[i]);
+        self.suspect_up[i] = false;
         let mods = self.mods();
         let triggered = std::mem::take(&mut self.triggered[i]);
         if !down && (triggered || prior || modifier(k) != 0) {
@@ -376,6 +379,31 @@ pub fn next() -> Option<Signal> {
 pub fn physically_held(k: Key) -> bool {
     ROUTER.with_borrow(|r| r.physical[k as usize] && !r.suppressed[k as usize])
 }
+// Query outside the router borrow: a Windows call may dispatch hook callbacks.
+// Only infer a missing release when the OS state isn't our own simulated up.
+pub fn reconcile(k: Key) -> Option<Signal> {
+    if k == PAD_ENTER || !physically_held(k) {
+        return None;
+    }
+    let up =
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(k.into()) } >= 0;
+    ROUTER.with_borrow_mut(|r| r.check_release(k, up))
+}
+impl Router {
+    fn check_release(&mut self, k: Key, up: bool) -> Option<Signal> {
+        let i = k as usize;
+        if !self.physical[i] || self.suppressed[i] || self.capture.is_some() {
+            return None;
+        }
+        if !std::mem::replace(&mut self.suspect_up[i], up) || !up {
+            return None;
+        }
+        self.physical[i] = false;
+        self.triggered[i] = false;
+        self.suspect_up[i] = false;
+        Some(Signal::Release(k, self.mods()))
+    }
+}
 #[cfg(test)]
 pub fn simulate_physical(k: Key, down: bool) {
     ROUTER.with_borrow_mut(|r| r.physical[k as usize] = down);
@@ -501,6 +529,7 @@ impl Hooks {
         ROUTER.with_borrow_mut(|r| *r = Router::default());
     }
     fn unregister(&mut self) {
+        crate::diagnostics::update(|r| r.hotkey_errors = [0; 2]);
         for (i, slot) in self.registered.iter_mut().enumerate() {
             if slot.take().is_some() {
                 unsafe {
@@ -530,13 +559,15 @@ impl Hooks {
         }
         self.unregister();
         for (i, h) in keys.into_iter().enumerate() {
-            if h.mods == 0
-                && (112..=135).contains(&h.key)
-                && h.key != F12
-                && unsafe { RegisterHotKey(null_mut(), i as i32 + 1, MOD_NOREPEAT, h.key.into()) }
+            if h.mods == 0 && (112..=135).contains(&h.key) && h.key != F12 {
+                if unsafe { RegisterHotKey(null_mut(), i as i32 + 1, MOD_NOREPEAT, h.key.into()) }
                     != 0
-            {
-                self.registered[i] = Some(h);
+                {
+                    self.registered[i] = Some(h);
+                } else {
+                    let code = unsafe { GetLastError() };
+                    crate::diagnostics::update(|r| r.hotkey_errors[i] = code.max(1));
+                }
             }
         }
     }
@@ -614,6 +645,10 @@ impl Hooks {
         }
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
+            if r.capture != capture || r.armed != enabled {
+                r.suspect_up.fill(false);
+                r.missed = 0;
+            }
             r.controls = controls;
             r.armed = enabled;
             r.watched = outputs;
@@ -624,6 +659,10 @@ impl Hooks {
                 r.watched[h.key as usize] = true;
             }
             r.bindings = bindings;
+            // A held trigger must be released before a fresh capture can use it.
+            if capture.is_some() {
+                r.triggered.fill(false);
+            }
             r.capture = capture;
         });
         unsafe {
@@ -647,6 +686,13 @@ impl Hooks {
             }
         }
         if keys && self.keyboard.is_null() || pointer_needed && self.mouse.is_null() {
+            crate::diagnostics::update(|r| {
+                r.stop = if keys && self.keyboard.is_null() {
+                    "键盘监听安装失败"
+                } else {
+                    "鼠标监听安装失败"
+                }
+            });
             self.unregister();
             self.clear_hooks();
             return false;
@@ -728,6 +774,43 @@ mod tests {
                 assert!(r.pending.is_empty());
             }
         }
+    }
+    #[test]
+    fn repeated_release_checks_ignore_transient_up_and_clear_stuck_hold() {
+        let mut r = Router {
+            window: 1,
+            armed: true,
+            ..Default::default()
+        };
+        r.bindings[0] = Some(Hotkey { key: 49, mods: 0 });
+        r.route(49, true, 1, 2, true);
+        for up in [true, false, true] {
+            assert!(r.check_release(49, up).is_none());
+        }
+        assert!(matches!(
+            r.check_release(49, true),
+            Some(Signal::Release(49, 0))
+        ));
+        assert!(!r.physical[49] && !r.triggered[49]);
+        assert!(r.check_release(49, true).is_none());
+    }
+    #[test]
+    fn registration_conflict_keeps_other_control_and_clears_on_retry() {
+        let keys = [Hotkey { key: 134, mods: 0 }, Hotkey { key: 135, mods: 0 }];
+        let mut h = Hooks::default();
+        unsafe {
+            PeekMessageW(&mut MSG::default(), null_mut(), 0, 0, PM_NOREMOVE);
+            assert_ne!(RegisterHotKey(null_mut(), 33, MOD_NOREPEAT, 134), 0);
+            h.register_controls(keys);
+            UnregisterHotKey(null_mut(), 33);
+        }
+        assert_eq!(h.registered, [None, Some(keys[1])]);
+        let report = crate::diagnostics::snapshot();
+        assert!(report.build > 0);
+        assert!(report.fault().unwrap().contains("占用"));
+        h.register_controls(keys);
+        assert_eq!(h.registered, keys.map(Some));
+        assert!(crate::diagnostics::snapshot().fault().is_none());
     }
     #[test]
     fn raw_recovery_requires_three_distinct_missed_presses() {

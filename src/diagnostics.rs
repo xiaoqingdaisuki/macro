@@ -6,6 +6,10 @@ use windows_sys::Win32::{
 
 #[derive(Default, Clone)]
 pub struct Report {
+    pub build: u32,
+    pub timer: &'static str,
+    pub hotkey_errors: [u32; 2],
+    pub input_error: Option<u32>,
     pub target: String,
     pub source: &'static str,
     pub raw: u64,
@@ -27,10 +31,61 @@ pub fn update(f: impl FnOnce(&mut Report)) {
 }
 pub fn snapshot() -> Report {
     let mut r = REPORT.with_borrow(Clone::clone);
+    r.build = windows_build();
     if r.pid != 0 {
         r.target = describe(r.pid);
     }
     r
+}
+fn windows_build() -> u32 {
+    use windows_sys::{Win32::System::Registry::*, core::w};
+    let mut text = [0u16; 32];
+    let mut len = size_of_val(&text) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            text.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != 0 {
+        return 0;
+    }
+    String::from_utf16_lossy(&text)
+        .trim_end_matches('\0')
+        .parse()
+        .unwrap_or(0)
+}
+impl Report {
+    pub fn fault(&self) -> Option<String> {
+        if self.build != 0 && self.build < 17134 {
+            return Some("旧版 Windows，可能不支持高精度计时".into());
+        }
+        if let Some(code) = self.input_error {
+            return Some(if code == 0 {
+                "最近提交不完整，系统未提供原因".into()
+            } else {
+                format!("最近输入提交失败 · Windows {code}")
+            });
+        }
+        let [a, b] = self.hotkey_errors;
+        let which = match (a != 0, b != 0) {
+            (false, false) => return None,
+            (true, true) => "启停",
+            (true, false) => "启用",
+            _ => "停止",
+        };
+        let code = if a != 0 { a } else { b };
+        Some(if code == ERROR_HOTKEY_ALREADY_REGISTERED {
+            format!("{which}热键被占用，已保留钩子监听")
+        } else {
+            format!("{which}热键注册失败 · Windows {code}")
+        })
+    }
 }
 pub fn pid(window: usize) -> u32 {
     let mut id = 0;

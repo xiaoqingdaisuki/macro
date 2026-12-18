@@ -13,6 +13,7 @@ pub enum Timing {
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    pub session_ready: bool,
     pub report: crate::diagnostics::Report,
     pub background_stage: Option<&'static str>,
     tracking_background: bool,
@@ -127,9 +128,10 @@ impl App {
     pub fn new(window: usize, dpi: i32) -> Self {
         let stored = config::load();
         let writable = stored.is_ok();
+        let (settings, recovered) = stored.unwrap_or_default();
         let mut a = Self {
             worker: Worker::new(window),
-            s: Arc::new(stored.unwrap_or_default()),
+            s: Arc::new(settings),
             enabled: false,
             page: 0,
             running: 0,
@@ -153,7 +155,9 @@ impl App {
             pending: None,
         };
         a.sync();
-        if !writable {
+        if recovered {
+            a.warning = Some("配置异常，已从备份恢复，请核对方案")
+        } else if !writable {
             a.warning = Some("配置读取失败，修改仅本次有效")
         }
         a

@@ -19,7 +19,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexW},
+        System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexExW},
         UI::{HiDpi::*, Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::*},
     },
     core::w,
@@ -378,12 +378,28 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = w!("macro.MainWindow");
-        let mutex = CreateMutexW(null(), 0, w!("Local\\macro.SingleInstance"));
+        // Only request synchronization access when an elevated instance exists.
+        let mutex = CreateMutexExW(
+            null(),
+            w!("Local\\macro.SingleInstance"),
+            0,
+            windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE,
+        );
         if mutex.is_null() || GetLastError() == ERROR_ALREADY_EXISTS {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
             let existing = FindWindowW(class, null());
             if !existing.is_null() {
                 ShowWindow(existing, SW_RESTORE);
                 SetForegroundWindow(existing);
+            } else if mutex.is_null() {
+                MessageBoxW(
+                    null_mut(),
+                    w!("无法确认是否已有实例，已停止启动"),
+                    w!("老情按键"),
+                    MB_ICONERROR,
+                );
             }
             return;
         }
@@ -413,6 +429,7 @@ fn main() {
             null(),
         );
         if hwnd.is_null() {
+            CloseHandle(mutex);
             MessageBoxW(
                 null_mut(),
                 w!("无法创建主窗口"),
@@ -421,8 +438,9 @@ fn main() {
             );
             return;
         }
-        let app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
-        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
+        let mut app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
+        app.diagnostics.session_ready =
+            WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
         APP.with_borrow_mut(|a| *a = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut msg = MSG::default();
@@ -430,6 +448,9 @@ fn main() {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        // Also join the worker if the message pump exits without WM_DESTROY.
+        let remaining = APP.with_borrow_mut(Option::take);
+        drop(remaining);
         CloseHandle(mutex);
     }
 }

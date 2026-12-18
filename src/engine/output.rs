@@ -10,6 +10,7 @@ pub(super) fn take_fault() -> bool {
 pub(super) fn send(events: &[INPUT]) -> usize {
     #[cfg(not(test))]
     let n = unsafe {
+        SetLastError(0);
         SendInput(
             events.len() as u32,
             events.as_ptr(),
@@ -18,7 +19,11 @@ pub(super) fn send(events: &[INPUT]) -> usize {
     };
     #[cfg(test)]
     let n = super::tests::submit(events);
+    let failure = (n != events.len()).then(|| unsafe { GetLastError() });
     update(|r| {
+        if failure.is_some() {
+            r.input_error = failure;
+        }
         r.accepted += n as u64;
         r.rejected += (events.len() - n) as u64;
     });
