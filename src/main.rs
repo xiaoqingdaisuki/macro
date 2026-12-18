@@ -66,7 +66,7 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
             {
                 a.animation = None
             }
-            Some((a.animation.is_some(), a.link.take()))
+            Some((a.animation.is_some(), std::mem::take(&mut a.open_project)))
         }) else {
             return;
         };
@@ -79,12 +79,8 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
         if IsIconic(hwnd) == 0 {
             UpdateWindow(hwnd);
         }
-        if let Some(project) = link {
-            let url = if project {
-                w!("https://github.com/xiaoqingdaisuki/macro")
-            } else {
-                w!("https://github.com/xiaoqingdaisuki")
-            };
+        if link {
+            let url = w!("https://github.com/xiaoqingdaisuki/macro");
             windows_sys::Win32::UI::Shell::ShellExecuteW(
                 hwnd,
                 w!("open"),

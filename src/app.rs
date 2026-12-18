@@ -52,7 +52,7 @@ pub enum Button {
     Replace(usize),
     Finish,
     DeleteEvent(usize),
-    Link(bool),
+    Project,
 }
 pub type Rect = [i32; 4];
 #[derive(Default)]
@@ -117,7 +117,7 @@ pub struct App {
     pub dpi: i32,
     pub fonts: crate::view::Fonts,
     pub animation: Option<(Instant, f32)>,
-    pub link: Option<bool>,
+    pub open_project: bool,
     writable: bool,
     segment_start: usize,
     replacing: Option<usize>,
@@ -146,7 +146,7 @@ impl App {
             dpi,
             fonts: Default::default(),
             animation: None,
-            link: None,
+            open_project: false,
             writable,
             segment_start: 0,
             replacing: None,
@@ -406,7 +406,7 @@ impl App {
                 self.show_diagnostics = true;
                 self.worker.send(Command::Inspect);
             }
-            Link(project) => self.link = Some(project),
+            Project => self.open_project = true,
             Select(i) => {
                 if i == self.s.selected {
                     return;
