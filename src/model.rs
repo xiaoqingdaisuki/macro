@@ -279,6 +279,9 @@ impl Sequence {
     }
 }
 pub fn compile(p: &Profile, mask: u64) -> Sequence {
+    // One interval is down-to-down. At 1 ms both edges share one submission.
+    let press = (p.interval / 2).min(30);
+    let rest = p.interval - press;
     let mut seq = Sequence {
         edges: Vec::new(),
         steps: Vec::new(),
@@ -296,9 +299,11 @@ pub fn compile(p: &Profile, mask: u64) -> Sequence {
             }
             Action::Tap(k) => {
                 seq.edges.push((*k, true));
-                seq.finish_step(p.interval);
+                if press != 0 {
+                    seq.finish_step(press);
+                }
                 seq.edges.push((*k, false));
-                seq.finish_step(p.interval);
+                seq.finish_step(rest);
             }
             Action::Macro(events) => {
                 seq.edges.reserve(events.len());
@@ -316,10 +321,12 @@ pub fn compile(p: &Profile, mask: u64) -> Sequence {
     if count > 0 {
         seq.edges.reserve(count * 2);
         seq.edges.extend(chord[..count].iter().map(|&k| (k, true)));
-        seq.finish_step(p.interval);
+        if press != 0 {
+            seq.finish_step(press);
+        }
         seq.edges
             .extend(chord[..count].iter().rev().map(|&k| (k, false)));
-        seq.finish_step(p.interval);
+        seq.finish_step(rest);
     }
     seq
 }
@@ -399,7 +406,7 @@ mod tests {
         assert!(s.validate().is_err());
     }
     #[test]
-    fn interval_controls_both_press_and_release() {
+    fn interval_covers_both_press_and_release() {
         let mut p = Settings::default().profiles[0].clone();
         p.rows = [65, 66]
             .map(|k| Row {
@@ -408,16 +415,29 @@ mod tests {
                 action: Action::Tap(k),
             })
             .to_vec();
-        p.interval = 30;
+        for interval in [1, 2, 3, 5, 10, 35, 60, 61, 1000, 60000] {
+            p.interval = interval;
+            for simultaneous in [true, false] {
+                p.simultaneous = simultaneous;
+                let s = compile(&p, 3);
+                assert!(s.steps.iter().all(|step| step.gap > 0));
+                assert_eq!(
+                    s.steps.iter().map(|step| step.gap).sum::<u32>(),
+                    interval * if simultaneous { 1 } else { 2 }
+                );
+            }
+        }
+        p.interval = 5;
+        p.simultaneous = true;
         let seq = compile(&p, 3);
-        assert!(seq.steps.iter().all(|s| s.gap == 30));
+        assert_eq!([seq.steps[0].gap, seq.steps[1].gap], [2, 3]);
         assert_eq!(&seq.edges[seq.bounds(0)], &[(65, true), (66, true)]);
         assert_eq!(&seq.edges[seq.bounds(1)], &[(66, false), (65, false)]);
         p.simultaneous = false;
         let seq = compile(&p, 3);
         assert_eq!(
             seq.steps.iter().map(|s| s.gap).collect::<Vec<_>>(),
-            [30, 30, 30, 30]
+            [2, 3, 2, 3]
         );
     }
     #[test]

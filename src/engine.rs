@@ -411,7 +411,6 @@ impl Engine {
             self.stop(None);
             return;
         }
-        self.play = None;
         let p = &self.settings.profiles[self.settings.selected];
         // Keep one plan for repeated presses; Apply, capture and disable invalidate it.
         let pid = diagnostics::pid(target);
@@ -427,7 +426,11 @@ impl Engine {
             r.pid = pid;
             r.stop = "";
         });
-        self.play = Some(Playback::new(self.cached.as_ref().unwrap().clone(), target));
+        let mut next = Playback::new(self.cached.as_ref().unwrap().clone(), target);
+        if let Some(mut old) = self.play.take() {
+            next.inherit(&mut old);
+        }
+        self.play = Some(next);
         self.notify(Notice::Running(mask));
     }
     fn signal(&mut self, signal: Signal) {
@@ -802,8 +805,8 @@ mod tests {
         let run = e.play.as_mut().unwrap();
         assert!(run.advance());
         assert_eq!(run.held_len, 1);
-        assert_eq!(run.plan.seq.steps[0].gap, 35);
-        assert_eq!(run.plan.seq.steps[1].gap, 35);
+        assert_eq!(run.plan.seq.steps[0].gap, 17);
+        assert_eq!(run.plan.seq.steps[1].gap, 18);
         e.signal(Signal::Emergency);
         SENT.with_borrow(|log| unsafe {
             assert_eq!(log.len(), 2);
@@ -978,6 +981,115 @@ mod tests {
                 });
             }
         }
+    }
+    #[test]
+    fn chord_change_preserves_common_keys_and_balances_cleanup() {
+        let mut e = engine(false);
+        Arc::make_mut(&mut e.settings).profiles[0].rows.push(Row {
+            binding: None,
+            enabled: true,
+            action: Action::Tap(66),
+        });
+        for slot in [0, 1, 0] {
+            e.signal(Signal::Trigger(slot, 1));
+            assert!(e.play.as_mut().unwrap().advance());
+        }
+        e.signal(Signal::Emergency);
+        SENT.with_borrow(|s| unsafe {
+            assert_eq!(s.len(), 4);
+            for (event, (k, down)) in
+                s.iter()
+                    .zip([(65, true), (66, true), (65, false), (66, false)])
+            {
+                assert_eq!(event.Anonymous.ki.wScan, input(k, down).Anonymous.ki.wScan);
+                assert_eq!(
+                    event.Anonymous.ki.dwFlags,
+                    input(k, down).Anonymous.ki.dwFlags
+                );
+            }
+        });
+    }
+    #[test]
+    fn macro_respects_physical_modifier_before_and_during_playback() {
+        for before in [true, false] {
+            for interrupt in [true, false] {
+                let mut e = engine(false);
+                let row = &mut Arc::make_mut(&mut e.settings).profiles[0].rows[0];
+                row.binding = Some(Hotkey { key: 120, mods: 0 });
+                row.action = Action::Macro(
+                    vec![
+                        Event {
+                            key: 162,
+                            down: true,
+                            ms: 0,
+                        },
+                        Event {
+                            key: 65,
+                            down: true,
+                            ms: 0,
+                        },
+                        Event {
+                            key: 65,
+                            down: false,
+                            ms: 5,
+                        },
+                        Event {
+                            key: 162,
+                            down: false,
+                            ms: 0,
+                        },
+                    ]
+                    .into(),
+                );
+                hooks::simulate_physical(162, before);
+                e.signal(Signal::Trigger(0, 1));
+                let run = e.play.as_mut().unwrap();
+                assert!(run.advance());
+                hooks::simulate_physical(162, !before);
+                if !interrupt {
+                    assert!(run.advance());
+                }
+                drop(e);
+                hooks::simulate_physical(162, false);
+                SENT.with_borrow(|s| unsafe {
+                    assert_eq!(s.len(), if before { 2 } else { 3 });
+                    assert!(s.iter().all(|x| x.Anonymous.ki.wScan
+                        != input(162, false).Anonymous.ki.wScan
+                        || x.Anonymous.ki.dwFlags & KEYEVENTF_KEYUP == 0));
+                });
+            }
+        }
+    }
+    #[test]
+    #[ignore = "wall-clock smoke measurement, fake output"]
+    fn measure_default_period() {
+        let mut e = engine(false);
+        e.signal(Signal::Trigger(0, 1));
+        let run = e.play.as_mut().unwrap();
+        let mut timer = Timer::new();
+        let mut times = Vec::with_capacity(501);
+        while times.len() < 501 {
+            while Instant::now() < run.due {
+                timer.wait(Some(run.due));
+            }
+            if run.cursor == 0 {
+                times.push(Instant::now());
+            }
+            assert!(run.advance());
+        }
+        let mut gaps: Vec<_> = times
+            .windows(2)
+            .map(|x| (x[1] - x[0]).as_micros())
+            .collect();
+        gaps.sort_unstable();
+        println!(
+            "500 periods in {:?}, median {} us, p95 {} us, max {} us",
+            times[500] - times[0],
+            gaps[249],
+            gaps[474],
+            gaps[499]
+        );
+        assert_eq!(SENT.with_borrow(|s| s.len()), 1001);
     }
     #[test]
     fn rapid_toggle_with_minimum_interval_leaves_no_held_key() {

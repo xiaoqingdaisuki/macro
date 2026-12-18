@@ -373,6 +373,13 @@ impl Drop for RawKeyboard {
 pub fn next() -> Option<Signal> {
     ROUTER.with_borrow_mut(|r| r.pending.pop_front())
 }
+pub fn physically_held(k: Key) -> bool {
+    ROUTER.with_borrow(|r| r.physical[k as usize] && !r.suppressed[k as usize])
+}
+#[cfg(test)]
+pub fn simulate_physical(k: Key, down: bool) {
+    ROUTER.with_borrow_mut(|r| r.physical[k as usize] = down);
+}
 pub fn queue_hotkey(time: u32, on: bool, background: bool) {
     ROUTER.with_borrow_mut(|r| {
         r.source = "系统热键";
@@ -575,10 +582,22 @@ impl Hooks {
             }
         });
         let controls = (listen && capture.is_none()).then_some(s.controls);
+        // Observe macro output keys too, including keys without a trigger binding.
+        let mut outputs = [false; 256];
+        if listen && capture.is_none() {
+            for row in p.rows.iter().filter(|r| r.enabled) {
+                if let Action::Macro(events) = &row.action {
+                    for e in events.iter() {
+                        outputs[e.key as usize] = true;
+                    }
+                }
+            }
+        }
         let keys = listen || capture.is_some();
         let pointer_needed = capture.is_some()
             || controls.is_some_and(|keys| keys.iter().any(|h| mouse(h.key)))
-            || enabled && bindings.iter().flatten().any(|h| mouse(h.key));
+            || enabled && bindings.iter().flatten().any(|h| mouse(h.key))
+            || [1, 2, 4, 5, 6].into_iter().any(|k| outputs[k]);
         if !keys || !pointer_needed {
             ROUTER.with_borrow_mut(|r| {
                 if !keys {
@@ -597,7 +616,7 @@ impl Hooks {
             r.window = window;
             r.controls = controls;
             r.armed = enabled;
-            r.watched = [false; 256];
+            r.watched = outputs;
             for k in [91, 92, 160, 161, 162, 163, 164, 165, F12] {
                 r.watched[k as usize] = true;
             }
