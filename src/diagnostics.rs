@@ -13,6 +13,9 @@ pub struct Report {
     pub triggers: u64,
     pub accepted: u64,
     pub rejected: u64,
+    pub duplicates: u64,
+    pub recoveries: u64,
+    pub release_failures: u64,
     pub stop: &'static str,
     pub pid: u32,
 }

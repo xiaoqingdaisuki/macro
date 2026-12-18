@@ -19,7 +19,7 @@ use windows_sys::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{LibraryLoader::GetModuleHandleW, RemoteDesktop::*, Threading::CreateMutexW},
         UI::{HiDpi::*, Input::KeyboardAndMouse::GetKeyState, WindowsAndMessaging::*},
     },
     core::w,
@@ -341,11 +341,27 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 update(hwnd, App::receive);
                 return 0;
             }
-            WM_POWERBROADCAST if w == 4 => {
-                update(hwnd, |a| a.click(Button::Stop));
+            WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+                let state = match (msg, w as u32) {
+                    (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => Some((1, true)),
+                    (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => Some((1, false)),
+                    (WM_POWERBROADCAST, PBT_APMSUSPEND) => Some((2, true)),
+                    (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+                        Some((2, false))
+                    }
+                    _ => None,
+                };
+                if let Some((flag, pause)) = state {
+                    APP.with_borrow(|app| {
+                        if let Some(a) = app {
+                            a.worker.send(engine::Command::Session(flag, pause))
+                        }
+                    });
+                }
                 return 1;
             }
             WM_DESTROY => {
+                WTSUnRegisterSessionNotification(hwnd);
                 APP.with_borrow_mut(|a| {
                     a.take();
                 });
@@ -406,6 +422,7 @@ fn main() {
             return;
         }
         let app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         APP.with_borrow_mut(|a| *a = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut msg = MSG::default();

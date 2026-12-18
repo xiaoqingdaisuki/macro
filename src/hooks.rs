@@ -21,6 +21,7 @@ pub enum Signal {
     Release(Key, u8),
     Emergency,
     Disconnected,
+    Recover,
     Cancel,
     Captured(Capture, Hotkey),
     Record(Key, bool, u32),
@@ -35,6 +36,7 @@ struct Router {
     capture: Option<Capture>,
     physical: [bool; 256],
     last_hook: [Option<u32>; 256],
+    missed: u8,
     last_control: Option<(u32, bool)>,
     source: &'static str,
     suppressed: [bool; 256],
@@ -53,6 +55,7 @@ impl Default for Router {
             capture: None,
             physical: [false; 256],
             last_hook: [None; 256],
+            missed: 0,
             last_control: None,
             source: "键鼠钩子",
             suppressed: [false; 256],
@@ -68,6 +71,7 @@ impl Router {
         if let Some((last, was_on)) = self.last_control {
             let age = last.wrapping_sub(time);
             if (1..60_000).contains(&age) || (age == 0 && (!was_on || on)) {
+                crate::diagnostics::update(|r| r.duplicates += 1);
                 return;
             }
         }
@@ -87,6 +91,9 @@ impl Router {
     fn route(&mut self, k: Key, down: bool, time: u32, foreground: usize, inside: bool) -> bool {
         let i = k as usize;
         if std::mem::replace(&mut self.physical[i], down) == down {
+            if self.watched[i] {
+                crate::diagnostics::update(|r| r.duplicates += 1);
+            }
             return self.suppressed[i];
         }
         let prior = std::mem::take(&mut self.suppressed[i]);
@@ -217,6 +224,17 @@ impl RawKeyboard {
             return;
         }
         if msg.message == WM_INPUT_DEVICE_CHANGE {
+            if msg.wParam == GIDC_ARRIVAL as usize {
+                ROUTER.with_borrow_mut(|r| {
+                    r.last_hook.fill(None);
+                    r.missed = 0;
+                    if r.capture.is_none() && !r.armed {
+                        r.physical[8..].fill(false);
+                        r.triggered[8..].fill(false);
+                        r.suppressed[8..].fill(false);
+                    }
+                });
+            }
             if msg.wParam == GIDC_REMOVAL as usize && self.1.contains(&(msg.lParam as usize)) {
                 self.1.retain(|&device| device != msg.lParam as usize);
                 ROUTER.with_borrow_mut(|r| {
@@ -303,15 +321,30 @@ impl Router {
     fn raw_key(&mut self, k: Key, down: bool, time: u32, foreground: impl FnOnce() -> usize) {
         let i = k as usize;
         let adding = self.capture == Some(Capture::Add);
-        if (!adding && (self.capture.is_some()
-            || self.controls.is_none()
-            || (!self.watched[i] && !self.physical[i])))
-            // Queued WM_INPUT may arrive after a newer sent hook callback.
-            || self.last_hook[i].is_some_and(|last| last.wrapping_sub(time) < 60_000)
-            || self.physical[i] == down
+        if (!adding
+            && (self.capture.is_some()
+                || self.controls.is_none()
+                || (!self.watched[i] && !self.physical[i])))
             || !valid(k)
         {
             return;
+        }
+        // A queued raw message can arrive after a newer hook transition.
+        if self.last_hook[i].is_some_and(|last| {
+            let age = last.wrapping_sub(time);
+            (1..60_000).contains(&age) || (age == 0 && down)
+        }) || self.physical[i] == down
+        {
+            crate::diagnostics::update(|r| r.duplicates += 1);
+            return;
+        }
+        // Only count independent, watched transitions without a hook callback.
+        if !adding && down {
+            self.missed += 1;
+            if self.missed >= 3 {
+                self.missed = 0;
+                self.pending.push_back(Signal::Recover);
+            }
         }
         let fg = foreground();
         if adding && fg != self.window {
@@ -378,6 +411,7 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
     let (handled, wake) = ROUTER.with_borrow_mut(|r| {
         let empty = r.pending.is_empty();
         if pt.is_none() {
+            r.missed = 0;
             r.last_hook[k as usize] = Some(time);
         }
         let handled = r.route(k, down, time, fg, inside);
@@ -447,11 +481,18 @@ unsafe extern "system" fn pointer(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[derive(Default)]
 pub struct Hooks {
+    #[cfg(test)]
+    pub simulated_failures: u8,
     registered: [Option<Hotkey>; 2],
     keyboard: HHOOK,
     mouse: HHOOK,
 }
 impl Hooks {
+    pub fn rebuild(&mut self) {
+        self.unregister();
+        self.clear_hooks();
+        ROUTER.with_borrow_mut(|r| *r = Router::default());
+    }
     fn unregister(&mut self) {
         for (i, slot) in self.registered.iter_mut().enumerate() {
             if slot.take().is_some() {
@@ -502,6 +543,12 @@ impl Hooks {
         capture: Option<Capture>,
     ) -> bool {
         // Keep the physical keyboard route installed across enable/disable.
+        #[cfg(test)]
+        if window == 0 {
+            let success = self.simulated_failures == 0;
+            self.simulated_failures = self.simulated_failures.saturating_sub(1);
+            return success;
+        }
         // A recorded macro may emit a control key. Do not reserve that output
         // through RegisterHotKey while playing; injected events are ignored by the hook.
         let p = &s.profiles[s.selected];
@@ -587,7 +634,7 @@ impl Hooks {
         }
         true
     }
-    fn clear_hooks(&mut self) {
+    pub fn clear_hooks(&mut self) {
         for h in [&mut self.keyboard, &mut self.mouse] {
             if !h.is_null() {
                 unsafe { UnhookWindowsHookEx(*h) };
@@ -662,6 +709,23 @@ mod tests {
                 assert!(r.pending.is_empty());
             }
         }
+    }
+    #[test]
+    fn raw_recovery_requires_three_distinct_missed_presses() {
+        let mut r = Router {
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        r.watched[49] = true;
+        for time in [1, 11] {
+            r.raw_key(49, true, time, || 2);
+            r.raw_key(49, true, time + 1, || unreachable!());
+            r.raw_key(49, false, time + 2, || 2);
+        }
+        assert!(r.pending.is_empty());
+        r.raw_key(49, true, 21, || 2);
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Recover)));
+        assert_eq!(r.missed, 0);
     }
     #[test]
     fn hotkey_and_raw_input_cannot_restart_after_stop() {

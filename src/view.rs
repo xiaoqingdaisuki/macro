@@ -450,12 +450,15 @@ impl Canvas {
                 format!("{} / {}", report.triggers, d.activations),
             ),
             (
-                "输入成功 / 失败",
+                "系统接收 / 失败",
                 format!("{} / {}", report.accepted, report.rejected),
             ),
             (
-                "最近后台启用",
-                d.background_stage.unwrap_or("未收到启用键").into(),
+                "去重 / 松键失败 / 恢复",
+                format!(
+                    "{} / {} / {}",
+                    report.duplicates, report.release_failures, report.recoveries
+                ),
             ),
         ];
         for (i, (title, v)) in rows.iter().enumerate() {
@@ -471,7 +474,8 @@ impl Canvas {
             } else if !a.ready() {
                 "请在当前方案添加并勾选按键。"
             } else {
-                "系统接收后，目标程序仍可能忽略输入。"
+                d.background_stage
+                    .unwrap_or("系统接收后，目标程序仍可能忽略输入。")
             }),
             0,
             SUB,

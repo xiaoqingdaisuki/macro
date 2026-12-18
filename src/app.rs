@@ -386,6 +386,10 @@ impl App {
     }
     pub fn click(&mut self, b: Button) {
         use Button::*;
+        if self.worker.finished() && !matches!(b, Dismiss | Stop | Project | Diagnostics) {
+            self.warning = Some("监听线程已退出，请重启程序");
+            return;
+        }
         self.focus = None;
         if self.warning.is_some() && !matches!(b, Dismiss | Stop) {
             return;

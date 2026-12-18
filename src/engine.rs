@@ -20,6 +20,7 @@ use windows_sys::Win32::{
 
 pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
+    Session(u8, bool),
     Inspect,
     Apply(Arc<Settings>, bool, bool),
     Capture(Capture, Recorder),
@@ -50,61 +51,91 @@ pub struct Worker {
 }
 
 impl Worker {
+    pub fn finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
     pub fn new(window: usize) -> Self {
         let (tx, commands) = mpsc::channel();
         let (notices, rx) = mpsc::channel();
         let (ready, id) = mpsc::sync_channel(1);
-        let handle = thread::spawn(move || unsafe {
-            let mut msg = MSG::default();
-            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-            let _ = ready.send(GetCurrentThreadId());
-            let mut engine = Engine::new(window, notices);
-            let mut raw = hooks::RawKeyboard::new();
-            engine.notify(Notice::RawKeyboard(raw.is_some()));
-            let mut timer = Timer::new();
-            loop {
-                while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                    if msg.message == WM_QUIT {
-                        return;
-                    }
-                    if msg.message == WM_HOTKEY {
-                        if let Some(Signal::Enable(on, background)) =
-                            engine.hooks.hotkey(&msg, engine.window)
-                        {
-                            hooks::queue_hotkey(msg.time, on, background)
+        let handle = thread::spawn(move || {
+            let failure = notices.clone();
+            let result = std::panic::catch_unwind(move || unsafe {
+                let mut msg = MSG::default();
+                PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
+                let _ = ready.send(GetCurrentThreadId());
+                let mut engine = Engine::new(window, notices);
+                let mut raw = hooks::RawKeyboard::new().or_else(hooks::RawKeyboard::new);
+                engine.notify(Notice::RawKeyboard(raw.is_some()));
+                let mut timer = Timer::new();
+                loop {
+                    for _ in 0..128 {
+                        if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                            break;
                         }
-                    } else {
-                        if matches!(msg.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE)
-                            && let Some(keyboard) = &mut raw
-                        {
-                            keyboard.read(&msg);
+                        if msg.message == WM_QUIT {
+                            return;
                         }
-                        DispatchMessageW(&msg);
+                        if msg.message == WM_HOTKEY {
+                            if let Some(Signal::Enable(on, background)) =
+                                engine.hooks.hotkey(&msg, engine.window)
+                            {
+                                hooks::queue_hotkey(msg.time, on, background)
+                            }
+                        } else {
+                            if matches!(msg.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE)
+                                && let Some(keyboard) = &mut raw
+                            {
+                                keyboard.read(&msg);
+                            }
+                            DispatchMessageW(&msg);
+                        }
                     }
-                }
-                while let Some(signal) = hooks::next() {
-                    engine.signal(signal)
-                }
-                while let Ok(cmd) = commands.try_recv() {
-                    if matches!(cmd, Command::Quit) {
-                        return;
+                    while let Some(signal) = hooks::next() {
+                        engine.signal(signal)
                     }
-                    engine.apply(cmd);
+                    while let Ok(cmd) = commands.try_recv() {
+                        if matches!(cmd, Command::Quit) {
+                            return;
+                        }
+                        if let Command::Session(flag, pause) = cmd {
+                            let old = engine.paused;
+                            engine.session(flag, pause);
+                            if old == 0 && engine.paused != 0 {
+                                drop(raw.take());
+                            }
+                            if old != 0 && engine.paused == 0 {
+                                raw = hooks::RawKeyboard::new().or_else(hooks::RawKeyboard::new);
+                                engine.notify(Notice::RawKeyboard(raw.is_some()));
+                            }
+                        } else if engine.paused == 0 {
+                            engine.apply(cmd);
+                        }
+                    }
+                    if !engine.release_fault() {
+                        engine.tick();
+                        engine.release_fault();
+                    }
+                    let due = engine.deadline();
+                    timer.wait(due);
                 }
-                engine.tick();
-                let due = engine.deadline();
-                timer.wait(due);
+            });
+            if result.is_err() {
+                let _ = failure.send(Notice::Failed);
+                unsafe {
+                    PostMessageW(window as HWND, CHANGED, 0, 0);
+                }
             }
         });
         Self {
-            id: id.recv().unwrap(),
+            id: id.recv().unwrap_or_default(),
             tx,
             rx,
             handle: Some(handle),
         }
     }
     pub fn send(&self, cmd: Command) {
-        if self.tx.send(cmd).is_ok() {
+        if self.id != 0 && self.tx.send(cmd).is_ok() {
             unsafe {
                 PostThreadMessageW(self.id, WM_APP, 0, 0);
             }
@@ -184,133 +215,10 @@ impl Drop for Timer {
     }
 }
 
-#[cfg(not(test))]
-fn submit(events: &[INPUT]) -> usize {
-    unsafe {
-        SendInput(
-            events.len() as u32,
-            events.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        ) as usize
-    }
-}
+mod output;
 
-// Tests must never send real input, including cleanup on drop.
-#[cfg(test)]
-use tests::submit;
-
-struct Plan {
-    pid: u32,
-    virtual_digits: bool,
-    mask: u64,
-    native: Vec<INPUT>,
-    seq: Sequence,
-}
-impl Plan {
-    fn encode(k: Key, down: bool, virtual_digits: bool) -> INPUT {
-        let mut event = input(k, down);
-        if virtual_digits && k.is_ascii_digit() {
-            let key = unsafe { &mut event.Anonymous.ki };
-            key.wVk = k.into();
-            key.dwFlags &= !KEYEVENTF_SCANCODE;
-        }
-        event
-    }
-    fn new(p: &Profile, mask: u64, pid: u32, virtual_digits: bool) -> Self {
-        let seq = compile(p, mask);
-        let native = seq
-            .edges
-            .iter()
-            .map(|&(k, d)| Self::encode(k, d, virtual_digits))
-            .collect();
-        Self {
-            mask,
-            native,
-            seq,
-            pid,
-            virtual_digits,
-        }
-    }
-}
-struct Playback {
-    mask: u64,
-    target: usize,
-    plan: Rc<Plan>,
-    cursor: usize,
-    due: Instant,
-    // Validated sequences never press a virtual key twice without releasing it.
-    held: [Key; 256],
-    held_len: usize,
-    submitted: bool,
-}
-impl Playback {
-    fn new(plan: Rc<Plan>, target: usize) -> Self {
-        Self {
-            mask: plan.mask,
-            target,
-            plan,
-            cursor: 0,
-            due: Instant::now(),
-            held: [0; 256],
-            held_len: 0,
-            submitted: false,
-        }
-    }
-    fn advance(&mut self) -> bool {
-        let seq = &self.plan.seq;
-        let range = seq.bounds(self.cursor);
-        let native = &self.plan.native[range.clone()];
-        let n = if native.is_empty() {
-            0
-        } else {
-            counted_submit(native)
-        };
-        self.submitted |= n > 0;
-        for &(k, down) in &seq.edges[range][..n] {
-            if down {
-                self.held[self.held_len] = k;
-                self.held_len += 1;
-            } else if let Some(i) = self.held[..self.held_len].iter().rposition(|&h| h == k) {
-                self.held.copy_within(i + 1..self.held_len, i);
-                self.held_len -= 1;
-            }
-        }
-        let gap = Duration::from_millis(seq.steps[self.cursor].gap.into());
-        let now = Instant::now();
-        self.due += gap;
-        // Avoid emitting a burst after a scheduler stall.
-        if self.due <= now {
-            self.due = now + gap
-        }
-        self.cursor = (self.cursor + 1) % seq.steps.len();
-        n == native.len()
-    }
-    fn pointer_outside(&self) -> bool {
-        if !self.plan.seq.steps[self.cursor].mouse_down {
-            return false;
-        }
-        let mut pt = POINT::default();
-        unsafe {
-            GetCursorPos(&mut pt) == 0
-                || GetAncestor(WindowFromPoint(pt), GA_ROOT) as usize != self.target
-        }
-    }
-}
-fn counted_submit(events: &[INPUT]) -> usize {
-    let n = submit(events);
-    update(|r| {
-        r.accepted += n as u64;
-        r.rejected += (events.len() - n) as u64;
-    });
-    n
-}
-impl Drop for Playback {
-    fn drop(&mut self) {
-        for &k in self.held[..self.held_len].iter().rev() {
-            counted_submit(&[Plan::encode(k, false, self.plan.virtual_digits)]);
-        }
-    }
-}
+mod playback;
+use playback::{Plan, Playback};
 
 struct Engine {
     window: usize,
@@ -324,6 +232,8 @@ struct Engine {
     capture: Option<Capture>,
     recorder: Recorder,
     expires: Instant,
+    paused: u8,
+    last_repair: Option<Instant>,
 }
 impl Engine {
     fn new(window: usize, tx: Sender<Notice>) -> Self {
@@ -339,6 +249,8 @@ impl Engine {
             capture: None,
             recorder: Recorder::default(),
             expires: Instant::now(),
+            paused: 0,
+            last_repair: None,
         }
     }
     fn notify(&self, msg: Notice) {
@@ -347,18 +259,63 @@ impl Engine {
             PostMessageW(self.window as HWND, CHANGED, 0, 0);
         }
     }
-    fn configure(&mut self) {
-        if !self.hooks.configure(
-            self.window,
-            &self.settings,
-            self.enabled,
-            self.listen,
-            self.capture,
-        ) {
-            self.enabled = false;
-            self.capture = None;
-            self.notify(Notice::Failed);
+    fn release_fault(&mut self) -> bool {
+        if !output::take_fault() {
+            return false;
         }
+        self.reset();
+        self.enabled = false;
+        self.configure();
+        self.notify(Notice::Disarmed);
+        self.notify(Notice::Idle(Some("松键失败，请手动按下并松开相关按键")));
+        true
+    }
+    fn session(&mut self, flag: u8, pause: bool) {
+        let old = self.paused;
+        if pause {
+            self.paused |= flag;
+        } else {
+            self.paused &= !flag;
+        }
+        if old == self.paused {
+            return;
+        }
+        if old == 0 {
+            self.reset();
+            self.enabled = false;
+            self.listen = false;
+            self.hooks.rebuild();
+            update(|r| r.stop = "锁屏或休眠，已停用");
+            self.notify(Notice::Disarmed);
+        }
+        if self.paused == 0 {
+            self.listen = true;
+            self.install(true);
+        }
+    }
+    fn configure(&mut self) {
+        self.install(false);
+    }
+    fn install(&mut self, recovering: bool) {
+        for attempt in 0..3 {
+            if self.hooks.configure(
+                self.window,
+                &self.settings,
+                self.enabled,
+                self.listen,
+                self.capture,
+            ) {
+                if recovering || attempt > 0 {
+                    update(|r| r.recoveries += 1);
+                }
+                return;
+            }
+            self.hooks.rebuild();
+        }
+        self.reset();
+        self.enabled = false;
+        self.listen = false;
+        self.notify(Notice::Failed);
     }
     fn reset(&mut self) {
         self.cached = None;
@@ -443,6 +400,7 @@ impl Engine {
             | Command::Finish
             | Command::AddKey(_)
             | Command::WindowKey(..)
+            | Command::Session(..)
             | Command::Inspect => return,
         }
         self.configure();
@@ -474,6 +432,16 @@ impl Engine {
     }
     fn signal(&mut self, signal: Signal) {
         match signal {
+            Signal::Recover if self.listen && self.capture.is_none() => {
+                if self
+                    .last_repair
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                {
+                    self.last_repair = Some(Instant::now());
+                    self.hooks.clear_hooks();
+                    self.install(true);
+                }
+            }
             Signal::Trigger(slot, target) if self.enabled && self.capture.is_none() => {
                 let p = &self.settings.profiles[self.settings.selected];
                 let Some(row) = p
@@ -616,10 +584,14 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     thread_local! {
+        static REJECT: Cell<bool> = const {Cell::new(false)};
         static NEXT_LIMIT: Cell<usize> = const { Cell::new(usize::MAX) };
         static SENT: RefCell<Vec<INPUT>> = const {RefCell::new(Vec::new())};
     }
     pub(super) fn submit(events: &[INPUT]) -> usize {
+        if REJECT.get() {
+            return 0;
+        }
         let n = NEXT_LIMIT.replace(usize::MAX).min(events.len());
         SENT.with_borrow_mut(|log| log.extend_from_slice(&events[..n]));
         n
@@ -638,6 +610,90 @@ mod tests {
             action: Action::Tap(65),
         });
         e
+    }
+    #[test]
+    fn recovery_is_rate_limited_and_stops_after_three_failures() {
+        update(|r| *r = Default::default());
+        let mut e = engine(false);
+        e.listen = true;
+        e.hooks.simulated_failures = 2;
+        e.signal(Signal::Recover);
+        e.signal(Signal::Recover);
+        assert!(e.enabled && e.listen);
+        assert_eq!(diagnostics::snapshot().recoveries, 1);
+        e.hooks.simulated_failures = 4;
+        e.last_repair = None;
+        e.signal(Signal::Recover);
+        assert_eq!(e.hooks.simulated_failures, 1);
+        assert!(!e.listen && !e.enabled && e.deadline().is_none());
+    }
+    #[test]
+    fn worker_rebuilds_after_nested_pause_and_records_again() {
+        let (tx, rx) = mpsc::channel();
+        let mut e = Engine::new(0, tx);
+        for _ in 0..15 {
+            e.session(1, true);
+            e.session(2, true);
+            e.session(1, false);
+            assert!(!e.listen);
+            e.session(2, false);
+            assert!(e.listen && !e.enabled);
+        }
+        e.apply(Command::Capture(Capture::Record, Recorder::default()));
+        for (k, t) in [(49, 10), (2, 50)] {
+            e.apply(Command::WindowKey(Capture::Record, k, true, 0, t));
+            e.apply(Command::WindowKey(Capture::Record, k, false, 0, t + 10));
+        }
+        e.apply(Command::Finish);
+        assert!(
+            rx.try_iter().any(
+                |n| matches!(n,Notice::Recorded(events) if events.len()==4 && events[3].ms==10)
+            )
+        );
+    }
+    #[test]
+    fn lock_and_sleep_never_resume_a_held_action() {
+        let mut e = engine(true);
+        e.signal(Signal::Trigger(0, 1));
+        assert!(e.play.as_mut().unwrap().advance());
+        e.session(1, true);
+        e.session(2, true);
+        e.session(2, false);
+        assert_eq!(e.paused, 1);
+        assert!(!e.enabled && !e.listen && e.play.is_none());
+        SENT.with_borrow(|s| assert_eq!(s.len(), 2));
+    }
+    #[test]
+    fn retry_only_failed_releases_and_bound_total_failure() {
+        update(|r| *r = Default::default());
+        let mut e = engine(false);
+        NEXT_LIMIT.set(0);
+        output::release(&mut [65, 66], false);
+        assert!(!e.release_fault());
+        SENT.with_borrow(|s| unsafe {
+            assert_eq!(s.len(), 2);
+            assert_eq!(s[0].Anonymous.ki.wScan, input(65, false).Anonymous.ki.wScan);
+            assert_eq!(s[1].Anonymous.ki.wScan, input(66, false).Anonymous.ki.wScan);
+        });
+        REJECT.set(true);
+        output::release(&mut [65], false);
+        REJECT.set(false);
+        assert!(e.release_fault());
+        assert!(!e.enabled && !e.release_fault());
+        let r = diagnostics::snapshot();
+        assert_eq!((r.accepted, r.rejected, r.release_failures), (2, 4, 1));
+    }
+    #[test]
+    fn unwind_releases_pending_input() {
+        let mut e = engine(true);
+        e.signal(Signal::Trigger(0, 1));
+        assert!(e.play.as_mut().unwrap().advance());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _engine = e;
+            panic!("simulated worker failure");
+        }));
+        assert!(result.is_err());
+        SENT.with_borrow(|s| assert_eq!(s.len(), 2));
     }
     #[test]
     fn virtual_digits_use_matching_key_up_on_interruption() {
