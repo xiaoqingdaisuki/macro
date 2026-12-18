@@ -32,7 +32,7 @@ pub(super) fn send(events: &[INPUT]) -> usize {
 
 // Retry only outstanding releases, never a down or an already accepted up.
 // Three bounded passes, no delayed input after the next session starts.
-pub(super) fn release(held: &mut [Key], virtual_digits: bool) {
+pub(super) fn release(held: &mut [Key]) {
     let mut pending = held.len();
     for _ in 0..3 {
         if pending == 0 {
@@ -41,7 +41,7 @@ pub(super) fn release(held: &mut [Key], virtual_digits: bool) {
         let mut failed = 0;
         for i in (0..pending).rev() {
             let k = held[i];
-            if send(&[Plan::encode(k, false, virtual_digits)]) == 0 {
+            if send(&[input(k, false)]) == 0 {
                 failed += 1;
                 held[pending - failed] = k;
             }

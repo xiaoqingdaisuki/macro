@@ -2,7 +2,6 @@ use super::*;
 
 pub(super) struct Plan {
     pub(super) pid: u32,
-    virtual_digits: bool,
     pub(super) mask: u64,
     native: Vec<INPUT>,
     emits: [bool; 256],
@@ -11,16 +10,7 @@ pub(super) struct Plan {
     pub(super) seq: Sequence,
 }
 impl Plan {
-    pub(super) fn encode(k: Key, down: bool, virtual_digits: bool) -> INPUT {
-        let mut event = input(k, down);
-        if virtual_digits && k.is_ascii_digit() {
-            let key = unsafe { &mut event.Anonymous.ki };
-            key.wVk = k.into();
-            key.dwFlags &= !KEYEVENTF_SCANCODE;
-        }
-        event
-    }
-    pub(super) fn new(p: &Profile, mask: u64, pid: u32, virtual_digits: bool) -> Self {
+    pub(super) fn new(p: &Profile, mask: u64, pid: u32) -> Self {
         let seq = compile(p, mask);
         let mut emits = [false; 256];
         for &(key, _) in &seq.edges {
@@ -31,18 +21,13 @@ impl Plan {
             .iter()
             .enumerate()
             .any(|(i, r)| mask & (1u64 << i) != 0 && matches!(r.action, Action::Macro(_)));
-        let native = seq
-            .edges
-            .iter()
-            .map(|&(k, d)| Self::encode(k, d, virtual_digits))
-            .collect();
+        let native = seq.edges.iter().map(|&(k, d)| input(k, d)).collect();
         Self {
             mask,
             native,
             emits,
             seq,
             pid,
-            virtual_digits,
             macro_sequence,
             chord: p.simultaneous && !macro_sequence,
         }
@@ -192,6 +177,6 @@ impl Drop for Playback {
                 }
             }
         }
-        output::release(&mut self.held[..self.held_len], self.plan.virtual_digits);
+        output::release(&mut self.held[..self.held_len]);
     }
 }

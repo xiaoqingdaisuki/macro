@@ -36,6 +36,7 @@ struct Router {
     capture: Option<Capture>,
     physical: [bool; 256],
     last_hook: [Option<u32>; 256],
+    last_hook_up: [Option<u32>; 256],
     missed: u8,
     last_control: Option<(u32, bool)>,
     source: &'static str,
@@ -56,6 +57,7 @@ impl Default for Router {
             capture: None,
             physical: [false; 256],
             last_hook: [None; 256],
+            last_hook_up: [None; 256],
             missed: 0,
             last_control: None,
             source: "键鼠钩子",
@@ -230,6 +232,7 @@ impl RawKeyboard {
             if msg.wParam == GIDC_ARRIVAL as usize {
                 ROUTER.with_borrow_mut(|r| {
                     r.last_hook.fill(None);
+                    r.last_hook_up.fill(None);
                     r.missed = 0;
                     if r.capture.is_none() && !r.armed {
                         r.physical[8..].fill(false);
@@ -335,7 +338,9 @@ impl Router {
         // A queued raw message can arrive after a newer hook transition.
         if self.last_hook[i].is_some_and(|last| {
             let age = last.wrapping_sub(time);
-            (1..60_000).contains(&age) || (age == 0 && down)
+            // An old release and a new press can share a millisecond. Do not
+            // let a delayed copy of that release cancel the new hold.
+            (1..60_000).contains(&age) || (age == 0 && (down || self.last_hook_up[i] == Some(time)))
         }) || self.physical[i] == down
         {
             crate::diagnostics::update(|r| r.duplicates += 1);
@@ -448,6 +453,9 @@ fn dispatch(k: Key, down: bool, time: u32, pt: Option<POINT>) -> bool {
         if pt.is_none() {
             r.missed = 0;
             r.last_hook[k as usize] = Some(time);
+            if !down {
+                r.last_hook_up[k as usize] = Some(time);
+            }
         }
         let handled = r.route(k, down, time, fg, inside);
         (handled, empty && !r.pending.is_empty())
@@ -863,6 +871,31 @@ mod tests {
         for _ in 0..3 {
             drop(RawKeyboard::new().expect("keyboard registration"));
         }
+    }
+    #[test]
+    fn rapid_repress_passes_through_and_ignores_old_raw_release() {
+        let mut r = Router {
+            window: 1,
+            armed: true,
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        r.watched[49] = true;
+        r.bindings[0] = Some(Hotkey { key: 49, mods: 0 });
+        for (down, t) in [(true, 9), (false, 10), (true, 10)] {
+            r.last_hook[49] = Some(t);
+            if !down {
+                r.last_hook_up[49] = Some(t);
+            }
+            assert!(!r.route(49, down, t, 2, true));
+        }
+        r.raw_key(49, false, 10, || unreachable!());
+        r.raw_key(49, true, 10, || unreachable!());
+        assert!(r.physical[49]);
+        assert_eq!(r.pending.len(), 3);
+        r.raw_key(49, false, 11, || 2);
+        assert!(!r.physical[49]);
+        assert_eq!(r.pending.len(), 4);
     }
     #[test]
     fn raw_and_hook_transitions_share_one_press() {

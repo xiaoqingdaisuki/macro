@@ -430,8 +430,7 @@ impl Engine {
             .as_ref()
             .is_none_or(|plan| plan.mask != mask || plan.pid != pid)
         {
-            let virtual_digits = diagnostics::uses_virtual_digits(pid);
-            self.cached = Some(Rc::new(Plan::new(p, mask, pid, virtual_digits)));
+            self.cached = Some(Rc::new(Plan::new(p, mask, pid)));
         }
         update(|r| {
             r.pid = pid;
@@ -706,7 +705,7 @@ mod tests {
         update(|r| *r = Default::default());
         let mut e = engine(false);
         NEXT_LIMIT.set(0);
-        output::release(&mut [65, 66], false);
+        output::release(&mut [65, 66]);
         assert!(!e.release_fault());
         SENT.with_borrow(|s| unsafe {
             assert_eq!(s.len(), 2);
@@ -714,7 +713,7 @@ mod tests {
             assert_eq!(s[1].Anonymous.ki.wScan, input(66, false).Anonymous.ki.wScan);
         });
         REJECT.set(true);
-        output::release(&mut [65], false);
+        output::release(&mut [65]);
         REJECT.set(false);
         assert!(e.release_fault());
         assert!(!e.enabled && !e.release_fault());
@@ -734,26 +733,32 @@ mod tests {
         SENT.with_borrow(|s| assert_eq!(s.len(), 2));
     }
     #[test]
-    fn virtual_digits_use_matching_key_up_on_interruption() {
-        let mut e = engine(false);
-        let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
-        p.rows[0].action = Action::Tap(b'1');
-        let mut run = Playback::new(Rc::new(Plan::new(p, 1, 1, true)), 1);
-        assert!(run.advance());
-        drop(run);
-        SENT.with_borrow(|log| unsafe {
-            assert_eq!(log.len(), 2);
-            for (i, event) in log.iter().enumerate() {
-                let key = event.Anonymous.ki;
-                assert_eq!(key.wVk, 49);
-                assert_eq!(key.dwFlags & KEYEVENTF_SCANCODE, 0);
-                assert_eq!(key.dwFlags & KEYEVENTF_KEYUP != 0, i == 1);
+    fn digits_use_scan_codes_for_normal_and_interrupted_releases() {
+        for digit in b'0'..=b'9' {
+            for interrupted in [true, false] {
+                let mut e = engine(false);
+                let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
+                p.rows[0].action = Action::Tap(digit);
+                let mut run = Playback::new(Rc::new(Plan::new(p, 1, 1)), 1);
+                assert!(run.advance());
+                if !interrupted {
+                    assert!(run.advance());
+                }
+                drop(run);
+                SENT.with_borrow(|log| unsafe {
+                    assert_eq!(log.len(), 2);
+                    for (i, event) in log.iter().enumerate() {
+                        let key = event.Anonymous.ki;
+                        assert_eq!(key.wVk, 0);
+                        let scan = MapVirtualKeyW(digit.into(), MAPVK_VK_TO_VSC) as u16;
+                        assert_ne!(scan, 0);
+                        assert_eq!(key.wScan, scan);
+                        assert_ne!(key.dwFlags & KEYEVENTF_SCANCODE, 0);
+                        assert_eq!(key.dwFlags & KEYEVENTF_KEYUP != 0, i == 1);
+                    }
+                });
             }
-            assert_ne!(
-                Plan::encode(49, true, false).Anonymous.ki.dwFlags & KEYEVENTF_SCANCODE,
-                0
-            );
-        });
+        }
     }
     #[test]
     fn snapshot_counts_failed_input_without_resetting_playback() {
@@ -1099,16 +1104,27 @@ mod tests {
     #[ignore = "wall-clock smoke measurement, fake output"]
     fn measure_default_period() {
         let mut e = engine(false);
+        Arc::make_mut(&mut e.settings).profiles[0].rows[0].action = Action::Tap(b'1');
         e.signal(Signal::Trigger(0, 1));
         let run = e.play.as_mut().unwrap();
         let mut timer = Timer::new();
         let mut times = Vec::with_capacity(501);
+        let mut presses = Vec::with_capacity(500);
+        let mut rests = Vec::with_capacity(500);
+        let mut released = None;
         while times.len() < 501 {
             while Instant::now() < run.due {
                 timer.wait(Some(run.due));
             }
+            let now = Instant::now();
             if run.cursor == 0 {
-                times.push(Instant::now());
+                if let Some(up) = released {
+                    rests.push(now.duration_since(up).as_micros());
+                }
+                times.push(now);
+            } else {
+                presses.push(now.duration_since(*times.last().unwrap()).as_micros());
+                released = Some(now);
             }
             assert!(run.advance());
         }
@@ -1124,7 +1140,23 @@ mod tests {
             gaps[474],
             gaps[499]
         );
-        assert_eq!(SENT.with_borrow(|s| s.len()), 1001);
+        presses.sort_unstable();
+        rests.sort_unstable();
+        println!("median down {} us, rest {} us", presses[249], rests[249]);
+        e.stop(None);
+        SENT.with_borrow(|s| unsafe {
+            assert_eq!(s.len(), 1002);
+            for (i, event) in s.iter().enumerate() {
+                let key = event.Anonymous.ki;
+                assert_eq!(key.wVk, 0);
+                assert_eq!(key.wScan, s[0].Anonymous.ki.wScan);
+                assert_eq!(
+                    key.dwFlags,
+                    KEYEVENTF_SCANCODE | if i % 2 == 1 { KEYEVENTF_KEYUP } else { 0 }
+                );
+            }
+            println!("digit 1 scan: {:#04x}", s[0].Anonymous.ki.wScan);
+        });
     }
     #[test]
     fn rapid_toggle_with_minimum_interval_leaves_no_held_key() {
