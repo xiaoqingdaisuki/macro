@@ -5,6 +5,8 @@ using System.Runtime.InteropServices;
 // disposes both devices. Keep the SDK's console output off the protocol pipe.
 [DllImport("kernel32.dll")]
 static extern int SetEvent(nint handle);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+static extern int MessageBoxW(nint owner, string text, string title, uint flags);
 
 using var input = Console.OpenStandardInput();
 using var reply = Console.OpenStandardOutput();
@@ -30,6 +32,15 @@ try
     var buttons = Profile("mouse", 0x4D02, new HidDescriptorBuilder().Mouse());
     reply.WriteByte((byte)'P');
     int init = input.ReadByte();
+    // A cleanup-only process must never install the driver or create devices.
+    if (init == 'U')
+        return HMUninstall.Run().Status switch
+        {
+            HMUninstallStatus.Removed => 0,
+            HMUninstallStatus.Blocked => 2,
+            HMUninstallStatus.RemovedRestartPending => 3,
+            _ => 1
+        };
     if (init != 'I' && init != 'B') return 0;
     Span<byte> handle = stackalloc byte[8];
     input.ReadExactly(handle);
@@ -38,6 +49,13 @@ try
     failure = (byte)'D';
     // Explicitly exclude the alternate USB/IP host controller on every OS.
     using var context = new HMContext(HMBackend.Umdf2);
+    if (!context.IsDriverInstalled && MessageBoxW(0,
+        "允许安装 HIDMaestro 共享驱动并将本机签名证书加入受信任根和受信任发布者吗？\n取消后本次使用系统输入。",
+        "老情按键 · 首次安装", 0x00010021) != 1)
+    {
+        reply.WriteByte((byte)'N');
+        return 0;
+    }
     context.InstallDriver();
     failure = (byte)'K';
     using var keyboard = context.CreateController(keys, "macro.keyboard");

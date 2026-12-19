@@ -48,7 +48,6 @@ pub(super) struct Playback {
     borrowed: [bool; 256],
     inherited: bool,
     pub(super) held_len: usize,
-    pub(super) submitted: bool,
     pub(super) check_at: Instant,
 }
 impl Playback {
@@ -65,7 +64,6 @@ impl Playback {
             borrowed: [false; 256],
             inherited: false,
             held_len: 0,
-            submitted: false,
             check_at: Instant::now() + Duration::from_millis(100),
         }
     }
@@ -110,7 +108,6 @@ impl Playback {
             native,
         );
         let complete = n == native.len();
-        self.submitted |= n > 0;
         for i in range.take(n) {
             let (k, down) = self.plan.seq.edges[i];
             if down {

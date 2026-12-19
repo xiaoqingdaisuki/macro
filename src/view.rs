@@ -21,7 +21,6 @@ const LIGHT: u32 = 0xeaf1ff;
 const GREEN: u32 = 0x0d866a;
 const RED: u32 = 0xc43646;
 const MUTED: u32 = 0x8194b3;
-const DIAGNOSTICS: Rect = [24, 18, 360, 250];
 const NOTICE: Rect = [45, 66, 318, 154];
 const NUMBER: Rect = [52, 49, 304, 188];
 const CAPTURE: Rect = [48, 50, 312, 186];
@@ -31,8 +30,6 @@ const RECORDER: Rect = [10, 10, 388, 266];
 pub fn backdrop(a: &App, x: i32, y: i32) -> Option<Button> {
     let (r, action) = if a.warning.is_some() {
         (NOTICE, Button::Dismiss)
-    } else if a.show_diagnostics {
-        (DIAGNOSTICS, Button::Dismiss)
     } else if a.edit.is_some() {
         (NUMBER, Button::Cancel)
     } else if a.capture.is_some_and(|c| c != Capture::Record) {
@@ -201,17 +198,20 @@ impl Canvas {
     fn header(&mut self, a: &App) {
         self.block([0, 0, WIDTH, 42], WHITE, 0);
         self.left([14, 0, 172, 42], "老情按键", 3, TEXT);
-        self.mid([91, 6, 40, 30], "诊断", 0, BLUE);
-        self.hit([91, 6, 40, 30], Button::Diagnostics);
-        let check = [134, 14, 14, 14];
+        #[cfg(feature = "hid")]
+        {
+            self.mid([88, 6, 55, 30], "清理驱动", 0, BLUE);
+            self.hit([88, 6, 55, 30], Button::Clean);
+        }
+        let check = [147, 14, 14, 14];
         if a.s.chime {
             self.block(check, BLUE, 4);
             self.mid(check, "✓", 0, WHITE);
         } else {
             self.panel(check, WHITE, MUTED, 4)
         }
-        self.left([153, 0, 70, 42], "开启提示音", 1, SUB);
-        self.hit([128, 5, 96, 32], Button::Chime);
+        self.left([164, 0, 60, 42], "开启提示音", 0, SUB);
+        self.hit([144, 5, 82, 32], Button::Chime);
         self.mid([224, 0, 94, 42], "by 唯满侠-墙纸", 0, SUB);
         self.block([318, 13, 1, 16], LINE, 0);
         self.mid([321, 0, 54, 42], "好评star", 0, SUB);
@@ -227,7 +227,7 @@ impl Canvas {
             self.hit(r, Button::Select(i));
         }
         #[cfg(feature = "hid")]
-        let (mode, color) = match a.diagnostics.backend {
+        let (mode, color) = match a.backend {
             crate::hid::Status::Starting => ("准备中", SUB),
             crate::hid::Status::Active => ("HID", BLUE),
             crate::hid::Status::System(_) => ("系统", 0xb76b04),
@@ -399,129 +399,6 @@ impl Canvas {
             if editing { "返回修改" } else { "知道了" },
             Button::Dismiss,
             true,
-        );
-    }
-    fn diagnostics(&mut self, a: &App) {
-        self.dialog(DIAGNOSTICS, Some(Button::Dismiss));
-        self.left([43, 28, 148, 35], "本次运行诊断", 3, TEXT);
-        let d = &a.diagnostics;
-        let report = &d.report;
-        if report.build != 0 {
-            self.left(
-                [190, 28, 148, 35],
-                &format!("Win {} · {}", report.build, report.timer),
-                0,
-                SUB,
-            );
-        }
-        let fault = report.fault();
-        #[cfg(not(feature = "hid"))]
-        let (backend, reason) = ("系统输入 · 无驱动版", None);
-        #[cfg(feature = "hid")]
-        let (backend, reason) = match d.backend {
-            crate::hid::Status::Starting => ("系统 · HID 准备中", None),
-            crate::hid::Status::Active => ("HIDMaestro", None),
-            crate::hid::Status::System(why) => ("系统输入", Some(why)),
-        };
-        let last = match d.last_control {
-            Some(true) => "启用",
-            Some(false) => "停止",
-            None => "未收到",
-        };
-        let sound = if !a.s.chime {
-            "已静音"
-        } else {
-            match d.sound {
-                None => "未请求",
-                Some(true) => "系统已接受",
-                Some(false) => "播放失败",
-            }
-        };
-        let rows = [
-            (
-                "最近前台目标",
-                if report.target.is_empty() {
-                    "未获取".into()
-                } else {
-                    report.target.clone()
-                },
-            ),
-            (
-                "键盘设备 / 事件",
-                match d.raw_keyboard {
-                    Some(true) => format!("{} / {} · Raw Input", report.devices, report.raw),
-                    Some(false) => "Raw Input 注册失败".into(),
-                    None => "等待初始化".into(),
-                },
-            ),
-            (
-                "启用来源 / 提示音",
-                format!(
-                    "{} / {}",
-                    if report.source.is_empty() {
-                        "未收到"
-                    } else {
-                        report.source
-                    },
-                    sound
-                ),
-            ),
-            (
-                "后台启用 / 停止",
-                format!("{} / {} · 最近{}", d.background[0], d.background[1], last),
-            ),
-            (
-                "执行键 / 回放",
-                format!("{} / {}", report.triggers, d.activations),
-            ),
-            #[cfg(feature = "hid")]
-            (
-                "HID / 系统 / 失败",
-                format!(
-                    "{} / {} / {}",
-                    report.accepted - report.system,
-                    report.system,
-                    report.rejected
-                ),
-            ),
-            #[cfg(not(feature = "hid"))]
-            (
-                "系统提交 / 失败",
-                format!("{} / {}", report.accepted, report.rejected),
-            ),
-            ("输出通道", backend.into()),
-            (
-                "去重 / 松键失败 / 恢复",
-                format!(
-                    "{} / {} / {}",
-                    report.duplicates, report.release_failures, report.recoveries
-                ),
-            ),
-        ];
-        for (i, (title, v)) in rows.iter().enumerate() {
-            let y = 58 + 18 * i as i32;
-            self.left([44, y, 137, 26], title, 1, SUB);
-            self.left([181, y, 184, 26], v, 1, TEXT);
-        }
-        self.block([43, 208, 318, 1], LINE, 0);
-        self.left(
-            [44, 217, 320, 32],
-            fault
-                .as_deref()
-                .or(d.issue)
-                .or(reason)
-                .unwrap_or(if !d.session_ready {
-                    "锁屏通知不可用，请在锁屏前停用"
-                } else if !report.stop.is_empty() {
-                    report.stop
-                } else if !a.ready() {
-                    "请在当前方案添加并勾选按键。"
-                } else {
-                    d.background_stage
-                        .unwrap_or("系统接收后，目标程序仍可能忽略输入。")
-                }),
-            0,
-            SUB,
         );
     }
     fn number(&mut self, timing: Timing, value: &str, selected: bool) {
@@ -799,9 +676,6 @@ pub fn paint(hwnd: HWND, app: &mut App) {
         if let Some(msg) = app.warning {
             dim(bits, len);
             c.notice(msg, app.edit.is_some());
-        } else if app.show_diagnostics {
-            dim(bits, len);
-            c.diagnostics(app);
         } else if let Some((target, value)) = &app.edit {
             dim(bits, len);
             c.number(*target, value, app.select_number);

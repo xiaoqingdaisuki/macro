@@ -1,5 +1,4 @@
 use crate::{
-    diagnostics::{self, update},
     hid,
     hooks::{self, Capture, Hooks, Signal},
     input::input,
@@ -22,7 +21,6 @@ use windows_sys::Win32::{
 pub const CHANGED: u32 = WM_APP + 1;
 pub enum Command {
     Session(u8, bool),
-    Inspect,
     Apply(Arc<Settings>, bool, bool),
     Capture(Capture, Recorder),
     AddKey(Key),
@@ -31,15 +29,12 @@ pub enum Command {
     Quit,
 }
 pub enum Notice {
-    Snapshot(diagnostics::Report),
-    RawKeyboard(bool),
     #[cfg(feature = "hid")]
     Backend(hid::Status),
     Disarmed,
-    Enable(bool, bool),
+    Enable(bool),
     Progress(Event),
     Running(u64),
-    Submitted,
     Idle(Option<&'static str>),
     Captured(Capture, Hotkey),
     Recorded(Vec<Event>),
@@ -74,7 +69,6 @@ impl Worker {
                 let mut engine = Engine::new(window, notices);
                 let mut raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
                 let _ = ready.send((GetCurrentThreadId(), raw.is_some()));
-                engine.notify(Notice::RawKeyboard(raw.is_some()));
                 #[cfg(feature = "hid")]
                 if raw.is_none() {
                     engine.notify(Notice::Backend(hid::Status::System("Raw Input 不可用")));
@@ -89,10 +83,8 @@ impl Worker {
                             return;
                         }
                         if msg.message == WM_HOTKEY {
-                            if let Some(Signal::Enable(on, background)) =
-                                engine.hooks.hotkey(&msg, engine.window)
-                            {
-                                hooks::queue_hotkey(msg.time, on, background)
+                            if let Some(Signal::Enable(on)) = engine.hooks.hotkey(&msg) {
+                                hooks::queue_hotkey(msg.time, on)
                             }
                         } else {
                             if matches!(msg.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE)
@@ -118,7 +110,6 @@ impl Worker {
                             }
                             if old != 0 && engine.paused == 0 {
                                 raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
-                                engine.notify(Notice::RawKeyboard(raw.is_some()));
                                 #[cfg(feature = "hid")]
                                 if let Some(driver) = &engine.driver
                                     && (raw.is_none() || !driver.borrow().connected())
@@ -218,19 +209,9 @@ impl Timer {
                 CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                 TIMER_ALL_ACCESS,
             );
-            let precise = !h.is_null();
-            if !precise {
+            if h.is_null() {
                 h = CreateWaitableTimerExW(null(), null(), 0, TIMER_ALL_ACCESS)
             }
-            update(|r| {
-                r.timer = if precise {
-                    "高精度"
-                } else if h.is_null() {
-                    "超时等待"
-                } else {
-                    "标准计时"
-                }
-            });
             Self(h, None)
         }
     }
@@ -409,19 +390,15 @@ impl Engine {
             self.enabled = false;
             self.listen = false;
             self.hooks.rebuild();
-            update(|r| r.stop = "锁屏或休眠，已停用");
             self.notify(Notice::Disarmed);
         }
         if self.paused == 0 {
             self.listen = true;
-            self.install(true);
+            self.configure();
         }
     }
     fn configure(&mut self) {
-        self.install(false);
-    }
-    fn install(&mut self, recovering: bool) {
-        for attempt in 0..3 {
+        for _ in 0..3 {
             if self.hooks.configure(
                 self.window,
                 &self.settings,
@@ -429,9 +406,6 @@ impl Engine {
                 self.listen,
                 self.capture,
             ) {
-                if recovering || attempt > 0 {
-                    update(|r| r.recoveries += 1);
-                }
                 return;
             }
             self.hooks.rebuild();
@@ -448,9 +422,6 @@ impl Engine {
         self.recorder = Recorder::default();
     }
     fn stop(&mut self, msg: Option<&'static str>) {
-        if let Some(reason) = msg {
-            update(|r| r.stop = reason);
-        }
         let capturing = self.capture.is_some();
         self.play = None;
         if capturing {
@@ -480,10 +451,6 @@ impl Engine {
             }
             return;
         }
-        if matches!(cmd, Command::Inspect) {
-            self.notify(Notice::Snapshot(diagnostics::snapshot()));
-            return;
-        }
         if let Command::AddKey(key) = cmd {
             if self.capture == Some(Capture::Add) && valid(key) && !mouse(key) {
                 self.signal(Signal::Captured(Capture::Add, Hotkey { key, mods: 0 }));
@@ -499,9 +466,6 @@ impl Engine {
                 self.configure();
             }
             return;
-        }
-        if self.play.is_some() {
-            update(|r| r.stop = "界面停用或配置变更");
         }
         self.reset();
         match cmd {
@@ -532,20 +496,21 @@ impl Engine {
             | Command::Finish
             | Command::AddKey(_)
             | Command::WindowKey(..)
-            | Command::Session(..)
-            | Command::Inspect => return,
+            | Command::Session(..) => return,
         }
         self.configure();
     }
     fn activate(&mut self, mask: u64, target: usize) {
         if mask == 0 {
-            update(|r| r.stop = "执行键停止或松开");
             self.stop(None);
             return;
         }
         let p = &self.settings.profiles[self.settings.selected];
         // Keep one plan for repeated presses; Apply, capture and disable invalidate it.
-        let pid = diagnostics::pid(target);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(target as HWND, &mut pid);
+        }
         if self
             .cached
             .as_ref()
@@ -553,10 +518,6 @@ impl Engine {
         {
             self.cached = Some(Rc::new(Plan::new(p, mask, pid)));
         }
-        update(|r| {
-            r.pid = pid;
-            r.stop = "";
-        });
         let mut next = Playback::new(
             self.cached.as_ref().unwrap().clone(),
             target,
@@ -578,7 +539,7 @@ impl Engine {
                 {
                     self.last_repair = Some(Instant::now());
                     self.hooks.clear_hooks();
-                    self.install(true);
+                    self.configure();
                 }
             }
             Signal::Trigger(slot, target) if self.enabled && self.capture.is_none() => {
@@ -591,7 +552,6 @@ impl Engine {
                     return;
                 };
                 let bit = 1u64 << slot;
-                update(|r| r.triggers += 1);
                 let mut mask = self
                     .play
                     .as_ref()
@@ -631,32 +591,19 @@ impl Engine {
                     }
                 }
             }
-            Signal::Enable(on, background) => {
+            Signal::Enable(on) => {
                 if self.listen && self.capture.is_none() {
-                    if on && background && self.play.is_none() {
-                        let pid = diagnostics::pid(unsafe { GetForegroundWindow() } as usize);
-                        update(|r| r.pid = pid);
-                    } else if !on && self.play.is_some() {
-                        update(|r| r.stop = "停止热键");
-                    }
                     if self.enabled == on {
-                        self.notify(Notice::Enable(on, background));
+                        self.notify(Notice::Enable(on));
                         return;
                     }
                     self.reset();
                     self.enabled = on;
-                    self.notify(Notice::Enable(on, background));
+                    self.notify(Notice::Enable(on));
                     self.configure();
                 }
             }
             Signal::Emergency | Signal::Disconnected => {
-                update(|r| {
-                    r.stop = if matches!(signal, Signal::Disconnected) {
-                        "键鼠设备断开，已停用"
-                    } else {
-                        "紧急停用"
-                    }
-                });
                 self.reset();
                 self.enabled = false;
                 self.configure();
@@ -716,17 +663,12 @@ impl Engine {
         if let Some(run) = self.play.as_mut() {
             let fg = unsafe { GetForegroundWindow() } as usize;
             if fg != run.target {
-                let pid = diagnostics::pid(fg);
-                update(|r| r.stop = diagnostics::changed(r.pid, pid));
                 self.stop(None);
             } else if Instant::now() >= run.due {
-                let first = !run.submitted;
                 if run.pointer_outside() {
                     self.stop(Some("鼠标移出目标窗口，已停止"));
                 } else if !run.advance() {
                     self.stop(Some("Windows 未完整接收输入，已停止"));
-                } else if first && run.submitted {
-                    self.notify(Notice::Submitted);
                 }
             }
         } else if self.capture.is_some()
@@ -794,14 +736,12 @@ mod tests {
 
     #[test]
     fn recovery_is_rate_limited_and_stops_after_three_failures() {
-        update(|r| *r = Default::default());
         let mut e = engine(false);
         e.listen = true;
         e.hooks.simulated_failures = 2;
         e.signal(Signal::Recover);
         e.signal(Signal::Recover);
         assert!(e.enabled && e.listen);
-        assert_eq!(diagnostics::snapshot().recoveries, 1);
         e.hooks.simulated_failures = 4;
         e.last_repair = None;
         e.signal(Signal::Recover);
@@ -846,7 +786,6 @@ mod tests {
     }
     #[test]
     fn retry_only_failed_releases_and_bound_total_failure() {
-        update(|r| *r = Default::default());
         let mut e = engine(false);
         NEXT_LIMIT.set(0);
         output::release(None, &mut [65, 66]);
@@ -861,8 +800,6 @@ mod tests {
         REJECT.set(false);
         assert!(e.release_fault());
         assert!(!e.enabled && !e.release_fault());
-        let r = diagnostics::snapshot();
-        assert_eq!((r.accepted, r.rejected, r.release_failures), (2, 4, 1));
     }
     #[test]
     fn unwind_releases_pending_input() {
@@ -905,8 +842,7 @@ mod tests {
         }
     }
     #[test]
-    fn snapshot_counts_failed_input_without_resetting_playback() {
-        update(|r| *r = Default::default());
+    fn disconnect_releases_key_after_failed_submission() {
         let mut e = engine(false);
         let (tx, rx) = mpsc::channel();
         e.tx = tx;
@@ -914,16 +850,11 @@ mod tests {
         assert!(e.play.as_mut().unwrap().advance());
         NEXT_LIMIT.set(0);
         assert!(!e.play.as_mut().unwrap().advance());
-        e.apply(Command::Inspect);
         assert!(e.play.is_some());
         assert!(matches!(rx.try_recv(), Ok(Notice::Running(_))));
-        let Notice::Snapshot(r) = rx.try_recv().unwrap() else {
-            panic!()
-        };
-        assert_eq!((r.triggers, r.accepted, r.rejected), (1, 1, 1));
         e.signal(Signal::Disconnected);
         assert!(!e.enabled && e.play.is_none());
-        assert_eq!(diagnostics::snapshot().accepted, 2);
+        SENT.with_borrow(|s| assert_eq!(s.len(), 2));
     }
     #[test]
     fn foreground_recording_keeps_edges_gaps_and_ignores_repeats() {
@@ -976,9 +907,9 @@ mod tests {
         e.tx = tx;
         e.listen = true;
         e.signal(Signal::Trigger(0, 1));
-        e.signal(Signal::Enable(true, true));
+        e.signal(Signal::Enable(true));
         assert!(matches!(rx.try_recv(), Ok(Notice::Running(1))));
-        assert!(matches!(rx.try_recv(), Ok(Notice::Enable(true, true))));
+        assert!(matches!(rx.try_recv(), Ok(Notice::Enable(true))));
         assert!(e.play.is_some());
     }
     #[test]

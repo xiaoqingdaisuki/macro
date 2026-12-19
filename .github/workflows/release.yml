@@ -28,7 +28,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macro-${{ matrix.variant }}-x64
-          path: dist/macro-${{ matrix.variant }}-x64.zip
+          path: dist/*.zip
           if-no-files-found: error
 
   draft:
@@ -46,7 +46,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists. Leave its assets and notes untouched."
+            exit 0
+          fi
+          cp '老情按键.zip' LaoQingAnJian.zip
+          cp '老情按键·无驱动版.zip' LaoQingAnJian-Lite.zip
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
-            --title "$GITHUB_REF_NAME" --notes "Windows x64。HID 版会自动安装或升级 HIDMaestro 并在本机信任驱动签名证书。无驱动版使用系统输入。" \
-            'macro-hid-x64.zip#老情按键 · HIDMaestro 驱动版' \
-            'macro-no-driver-x64.zip#老情按键 · 无驱动版'
+            --title "老情按键 $GITHUB_REF_NAME" --notes "Windows x64。任选一份 ZIP，解压后运行同名 EXE。两版共用按键方案。" \
+            'LaoQingAnJian.zip#老情按键.zip' \
+            'LaoQingAnJian-Lite.zip#老情按键·无驱动版.zip'
