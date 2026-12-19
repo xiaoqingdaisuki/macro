@@ -70,8 +70,8 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
                 .is_some_and(|app| std::mem::take(&mut app.confirm_cleanup))
         }) && MessageBoxW(
             hwnd,
-            w!("确认清理驱动文件? 下次打开时会重新安装"),
-            w!("老情按键 · 清理共享驱动并退出"),
+            w!("确认清理驱动并退出程序？\n下次运行时需要重新安装。"),
+            w!("老情按键 · 清理驱动"),
             MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
         ) == IDOK
         {
@@ -475,7 +475,10 @@ fn main() {
         #[cfg(feature = "hid")]
         if CLEAN_ON_EXIT.take() {
             let (msg, icon) = match hid::uninstall() {
-                Ok(0) => (w!("驱动清理完成，按键方案已保留。"), MB_ICONINFORMATION),
+                Ok(0) => (
+                    w!("驱动已清理，按键方案已保留。\n下次运行时需要重新安装。"),
+                    MB_ICONINFORMATION,
+                ),
                 Ok(2) => (
                     w!("其他程序正在使用共享驱动。请关闭相关程序后重试。"),
                     MB_ICONWARNING,
