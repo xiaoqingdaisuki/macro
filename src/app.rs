@@ -13,6 +13,7 @@ pub enum Timing {
 }
 #[derive(Default)]
 pub struct Diagnostics {
+    #[cfg(feature = "hid")]
     pub backend: crate::hid::Status,
     pub session_ready: bool,
     pub report: crate::diagnostics::Report,
@@ -131,7 +132,7 @@ impl App {
         let writable = stored.is_ok();
         let (settings, recovered) = stored.unwrap_or_default();
         let mut a = Self {
-            worker: Worker::new(window),
+            worker: Worker::new(window, &settings),
             s: Arc::new(settings),
             enabled: false,
             page: 0,
@@ -290,6 +291,7 @@ impl App {
                     }
                 }
                 Notice::Snapshot(report) => self.diagnostics.report = report,
+                #[cfg(feature = "hid")]
                 Notice::Backend(status) => self.diagnostics.backend = status,
                 Notice::RawKeyboard(active) => self.diagnostics.raw_keyboard = Some(active),
                 Notice::Enable(on, background) => {

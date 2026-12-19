@@ -40,5 +40,15 @@ try {
     $stream.Dispose()
 }
 
+# Build only custom keyboard/mouse descriptors. Keep the entire x64 UMDF
+# deployment set and its notices, never the unrelated device catalog.
+$sdk = [Reflection.Assembly]::ReflectionOnlyLoadFrom("$out\HIDMaestro.Core.dll")
+$remove = foreach ($name in $sdk.GetManifestResourceNames()) {
+    if ($name -match '^HIDMaestro\.(Profiles|Usbip|Native\.arm64|VR)\.') {
+        '<resource name="' + [Security.SecurityElement]::Escape($name) + '" action="remove" />'
+    }
+}
+@('<linker><assembly fullname="HIDMaestro.Core">', $remove, '</assembly></linker>') |
+    Set-Content -LiteralPath "$out\resources.xml" -Encoding UTF8
 dotnet publish "$PSScriptRoot\Macro.Hid.csproj" -c Release --artifacts-path "$out\artifacts" -p:MaestroDir="$out" -o "$out\publish" --nologo
 if ($LASTEXITCODE -ne 0) { throw 'Publishing Macro.Hid failed. Install the .NET 10 SDK on the build machine.' }

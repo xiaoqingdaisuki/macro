@@ -33,6 +33,7 @@ pub enum Command {
 pub enum Notice {
     Snapshot(diagnostics::Report),
     RawKeyboard(bool),
+    #[cfg(feature = "hid")]
     Backend(hid::Status),
     Disarmed,
     Enable(bool, bool),
@@ -57,10 +58,13 @@ impl Worker {
     pub fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
     }
-    pub fn new(window: usize) -> Self {
+    pub fn new(window: usize, _settings: &Settings) -> Self {
+        #[cfg(feature = "hid")]
+        let with_mouse = hid::needs_mouse(_settings);
         let (tx, commands) = mpsc::channel();
         let (notices, rx) = mpsc::channel();
         let (ready, id) = mpsc::sync_channel(1);
+        #[cfg(feature = "hid")]
         let (opened, driver) = mpsc::channel();
         let handle = thread::spawn(move || {
             let failure = notices.clone();
@@ -71,6 +75,7 @@ impl Worker {
                 let mut raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
                 let _ = ready.send((GetCurrentThreadId(), raw.is_some()));
                 engine.notify(Notice::RawKeyboard(raw.is_some()));
+                #[cfg(feature = "hid")]
                 if raw.is_none() {
                     engine.notify(Notice::Backend(hid::Status::System("Raw Input 不可用")));
                 }
@@ -114,9 +119,9 @@ impl Worker {
                             if old != 0 && engine.paused == 0 {
                                 raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
                                 engine.notify(Notice::RawKeyboard(raw.is_some()));
-                                if engine.driver.is_some()
-                                    && (raw.is_none()
-                                        || hid::find_devices() != engine.hooks.devices)
+                                #[cfg(feature = "hid")]
+                                if let Some(driver) = &engine.driver
+                                    && (raw.is_none() || !driver.borrow().connected())
                                 {
                                     engine.driver_lost();
                                 }
@@ -127,6 +132,7 @@ impl Worker {
                     }
                     // A held toggle may have started during deployment. Switch
                     // at a cycle boundary, never between a press and release.
+                    #[cfg(feature = "hid")]
                     if engine.paused == 0
                         && engine
                             .play
@@ -146,7 +152,10 @@ impl Worker {
                         engine.tick();
                         engine.release_fault();
                     }
+                    #[cfg(feature = "hid")]
                     let process = engine.driver.as_ref().map(|d| d.borrow().process());
+                    #[cfg(not(feature = "hid"))]
+                    let process = None;
                     if timer.wait(engine.deadline(), process) {
                         engine.driver_lost();
                     }
@@ -159,11 +168,14 @@ impl Worker {
                 }
             }
         });
-        let (id, registered) = id.recv().unwrap_or_default();
+        let (id, _registered) = id.recv().unwrap_or_default();
         // Keep driver deployment off both the UI and the input thread.
-        let setup = registered.then(|| {
+        #[cfg(not(feature = "hid"))]
+        let setup = None;
+        #[cfg(feature = "hid")]
+        let setup = _registered.then(|| {
             thread::spawn(move || {
-                if opened.send(hid::Driver::open()).is_ok() {
+                if opened.send(hid::Driver::open(with_mouse)).is_ok() {
                     unsafe { PostThreadMessageW(id, WM_APP, 0, 0) };
                 }
             })
@@ -322,9 +334,16 @@ impl Engine {
             PostMessageW(self.window as HWND, CHANGED, 0, 0);
         }
     }
+    #[cfg(feature = "hid")]
     fn connect(&mut self, result: Result<hid::Driver, &'static str>, registered: bool) {
-        let status = match result {
-            Ok(driver) if registered && hid::find_devices() == Some(driver.handles) => {
+        let status = match result.and_then(|mut driver| {
+            if !registered || !driver.connected() {
+                return Err("无法隔离虚拟设备输入");
+            }
+            driver.prepare(&self.settings)?;
+            Ok(driver)
+        }) {
+            Ok(driver) => {
                 self.hooks.devices = Some(driver.handles);
                 self.driver = Some(Rc::new(std::cell::RefCell::new(driver)));
                 if let Some(run) = self.play.as_mut() {
@@ -333,11 +352,15 @@ impl Engine {
                 self.configure();
                 hid::Status::Active
             }
-            Ok(_) => hid::Status::System("无法隔离虚拟设备输入"),
             Err(reason) => hid::Status::System(reason),
         };
         self.notify(Notice::Backend(status));
     }
+    #[cfg(not(feature = "hid"))]
+    fn driver_lost(&mut self) {
+        unreachable!("no driver process")
+    }
+    #[cfg(feature = "hid")]
     fn driver_lost(&mut self) {
         if self.driver.is_none() {
             return;
@@ -356,6 +379,7 @@ impl Engine {
         self.notify(Notice::Idle(Some("HID 断开，重新启用后使用系统输入")));
     }
     fn release_fault(&mut self) -> bool {
+        #[cfg(feature = "hid")]
         if self.driver.as_ref().is_some_and(|d| d.borrow().failed) {
             self.driver_lost();
             return true;
@@ -485,6 +509,14 @@ impl Engine {
                 self.listen = listen;
                 self.settings = s;
                 self.enabled = enabled;
+                #[cfg(feature = "hid")]
+                if let Some(driver) = &self.driver {
+                    let result = driver.borrow_mut().prepare(&self.settings);
+                    match result {
+                        Ok(ids) => self.hooks.devices = Some(ids),
+                        Err(_) => return self.driver_lost(),
+                    }
+                }
             }
             Command::Capture(mode, recorder) => {
                 self.recorder = recorder;
@@ -742,6 +774,7 @@ mod tests {
         });
         e
     }
+    #[cfg(feature = "hid")]
     #[test]
     fn unavailable_driver_keeps_first_launch_usable() {
         let mut e = engine(false);

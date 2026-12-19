@@ -6,14 +6,21 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <SelfContained>true</SelfContained>
-    <PublishTrimmed>true</PublishTrimmed>
-    <PublishSingleFile>true</PublishSingleFile>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PublishAot>true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StackTraceSupport>false</StackTraceSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ThreadPoolMinThreads>1</ThreadPoolMinThreads>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
     <DebugType>none</DebugType>
     <RuntimePackage>$(NuGetPackageRoot)\microsoft.netcore.app.runtime.win-x64\$(BundledNETCoreAppPackageVersion)</RuntimePackage>
   </PropertyGroup>
   <ItemGroup>
+    <IlcArg Include="--substitution:$(MaestroDir)\resources.xml" />
     <Reference Include="HIDMaestro.Core" HintPath="$(MaestroDir)\HIDMaestro.Core.dll" />
     <EmbeddedResource Include="$(MaestroDir)\LICENSE" LogicalName="HIDMaestro.LICENSE" />
     <EmbeddedResource Include="$(MaestroDir)\THIRD-PARTY-NOTICES.txt" LogicalName="HIDMaestro.NOTICES" />

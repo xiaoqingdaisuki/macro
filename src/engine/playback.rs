@@ -6,6 +6,7 @@ pub(super) struct Plan {
     native: Vec<INPUT>,
     emits: [bool; 256],
     macro_sequence: bool,
+    one_ms_taps: bool,
     chord: bool,
     pub(super) seq: Sequence,
 }
@@ -29,6 +30,7 @@ impl Plan {
             seq,
             pid,
             macro_sequence,
+            one_ms_taps: !macro_sequence && p.interval == 1,
             chord: p.simultaneous && !macro_sequence,
         }
     }
@@ -126,7 +128,16 @@ impl Playback {
         // Each direction change may wait for a hardware report. Yield to the
         // message pump during long zero-delay recordings so stop/focus changes
         // do not have to wait for as many as 1024 reports.
-        if self.driver.is_some() && self.plan.macro_sequence {
+        if self.driver.is_some() && self.plan.one_ms_taps {
+            // SendInput batches both edges at 1 ms. HIDMaestro requires two
+            // separate reports at least 1 ms apart. Let our waitable timer
+            // sleep between them instead of spinning in the SDK.
+            if self.resume_edge == 0 {
+                range.end = range.start + range.len() / 2;
+            } else {
+                range.start = self.resume_edge;
+            }
+        } else if self.driver.is_some() && self.plan.macro_sequence {
             range.start = range.start.max(self.resume_edge);
             range.end = step_end.min(range.start + 16);
         }
@@ -162,6 +173,9 @@ impl Playback {
         if range.end < step_end {
             self.resume_edge = range.end;
             self.due = Instant::now();
+            if self.plan.one_ms_taps {
+                self.due += Duration::from_millis(1);
+            }
             return true;
         }
         self.resume_edge = 0;
@@ -176,10 +190,15 @@ impl Playback {
         self.cursor = (self.cursor + 1) % seq.steps.len();
         true
     }
+    #[cfg(feature = "hid")]
     fn uses_hid(&self, k: Key) -> bool {
         self.driver
             .as_ref()
             .is_some_and(|driver| driver.borrow().supports(k))
+    }
+    #[cfg(not(feature = "hid"))]
+    fn uses_hid(&self, _: Key) -> bool {
+        false
     }
     pub(super) fn can_check(&self, k: Key) -> bool {
         // GetAsyncKeyState merges physical and virtual keyboards. Only the

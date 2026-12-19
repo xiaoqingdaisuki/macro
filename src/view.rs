@@ -226,11 +226,13 @@ impl Canvas {
             self.mid(r, s, 1, if on { WHITE } else { SUB });
             self.hit(r, Button::Select(i));
         }
+        #[cfg(feature = "hid")]
         let (mode, color) = match a.diagnostics.backend {
             crate::hid::Status::Starting => ("准备中", SUB),
             crate::hid::Status::Active => ("HID", BLUE),
             crate::hid::Status::System(_) => ("系统", 0xb76b04),
         };
+        #[cfg(feature = "hid")]
         self.mid([254, 48, 42, 32], mode, 0, color);
         self.mid(
             [296, 48, 61, 32],
@@ -413,6 +415,9 @@ impl Canvas {
             );
         }
         let fault = report.fault();
+        #[cfg(not(feature = "hid"))]
+        let (backend, reason) = ("系统输入 · 无驱动版", None);
+        #[cfg(feature = "hid")]
         let (backend, reason) = match d.backend {
             crate::hid::Status::Starting => ("系统 · HID 准备中", None),
             crate::hid::Status::Active => ("HIDMaestro", None),
@@ -469,6 +474,7 @@ impl Canvas {
                 "执行键 / 回放",
                 format!("{} / {}", report.triggers, d.activations),
             ),
+            #[cfg(feature = "hid")]
             (
                 "HID / 系统 / 失败",
                 format!(
@@ -477,6 +483,11 @@ impl Canvas {
                     report.system,
                     report.rejected
                 ),
+            ),
+            #[cfg(not(feature = "hid"))]
+            (
+                "系统提交 / 失败",
+                format!("{} / {}", report.accepted, report.rejected),
             ),
             ("输出通道", backend.into()),
             (

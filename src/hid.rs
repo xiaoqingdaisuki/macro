@@ -1,7 +1,7 @@
 //! HIDMaestro owns the devices. Rust owns the complete state of each report.
 mod bridge;
 
-use crate::model::{Key, PAD_ENTER, mouse};
+use crate::model::{Action, Key, PAD_ENTER, Settings, mouse};
 use std::{cell::RefCell, ptr::null_mut, rc::Rc, thread, time::Duration};
 use windows_sys::Win32::{
     Devices::HumanInterfaceDevice::{HIDD_ATTRIBUTES, HidD_GetAttributes},
@@ -53,7 +53,17 @@ fn attributes(device: HANDLE) -> Option<HIDD_ATTRIBUTES> {
     }
 }
 
-pub fn find_devices() -> Option<Handles> {
+pub fn needs_mouse(settings: &Settings) -> bool {
+    settings.profiles[settings.selected].rows.iter().any(|row| {
+        row.enabled
+            && match &row.action {
+                Action::Tap(key) => mouse(*key),
+                Action::Macro(events) => events.iter().any(|event| mouse(event.key)),
+            }
+    })
+}
+
+fn find_devices(with_mouse: bool) -> Option<Handles> {
     let mut count = 0;
     let size = size_of::<RAWINPUTDEVICELIST>() as u32;
     if unsafe { GetRawInputDeviceList(null_mut(), &mut count, size) } != 0 {
@@ -63,6 +73,9 @@ pub fn find_devices() -> Option<Handles> {
     let n = unsafe { GetRawInputDeviceList(devices.as_mut_ptr(), &mut count, size) };
     let mut ids = [0; 2];
     for d in devices.get(..n as usize)? {
+        if !with_mouse && d.dwType == RIM_TYPEMOUSE {
+            continue;
+        }
         if !matches!(d.dwType, RIM_TYPEKEYBOARD | RIM_TYPEMOUSE) {
             continue;
         }
@@ -80,7 +93,8 @@ pub fn find_devices() -> Option<Handles> {
             *id = d.hDevice as usize;
         }
     }
-    (!ids.contains(&0)).then_some(ids)
+    (ids[RIM_TYPEKEYBOARD as usize] != 0 && (!with_mouse || ids[RIM_TYPEMOUSE as usize] != 0))
+        .then_some(ids)
 }
 
 // Preserve the active layout's physical positions for text keys. The table
@@ -214,21 +228,42 @@ impl Driver {
         self.bridge.handle()
     }
 
-    pub fn open() -> Result<Self, &'static str> {
-        let bridge = bridge::Bridge::open()?;
+    pub fn open(with_mouse: bool) -> Result<Self, &'static str> {
+        let bridge = bridge::Bridge::open(with_mouse)?;
+        let handles = Self::wait_devices(with_mouse)?;
+        Ok(Self {
+            bridge,
+            codes: std::array::from_fn(|i| usage(i as Key)),
+            state: State::default(),
+            failed: false,
+            handles,
+        })
+    }
+    fn wait_devices(with_mouse: bool) -> Result<Handles, &'static str> {
         for _ in 0..30 {
-            if let Some(handles) = find_devices() {
-                return Ok(Self {
-                    bridge,
-                    codes: std::array::from_fn(|i| usage(i as Key)),
-                    state: State::default(),
-                    failed: false,
-                    handles,
-                });
+            if let Some(handles) = find_devices(with_mouse) {
+                return Ok(handles);
             }
             thread::sleep(Duration::from_millis(50));
         }
         Err("无法识别 HIDMaestro 输入设备")
+    }
+    pub fn connected(&self) -> bool {
+        find_devices(self.handles[RIM_TYPEMOUSE as usize] != 0) == Some(self.handles)
+    }
+    // Called only at configuration/cycle boundaries, never in the input loop.
+    pub fn prepare(&mut self, settings: &Settings) -> Result<Handles, &'static str> {
+        if self.handles[RIM_TYPEMOUSE as usize] == 0 && needs_mouse(settings) {
+            if !self.bridge.write(b"M\0", 5000) {
+                return Err("无法创建 HID 虚拟鼠标");
+            }
+            let handles = Self::wait_devices(true)?;
+            if handles[RIM_TYPEKEYBOARD as usize] != self.handles[RIM_TYPEKEYBOARD as usize] {
+                return Err("HID 键盘已断开");
+            }
+            self.handles = handles;
+        }
+        Ok(self.handles)
     }
 
     pub fn supports(&self, key: Key) -> bool {
@@ -241,7 +276,7 @@ impl Driver {
         }
         let sent = self
             .state
-            .submit(&self.codes, edges, |bytes| self.bridge.write(bytes));
+            .submit(&self.codes, edges, |bytes| self.bridge.write(bytes, 400));
         self.failed = sent == 0;
         sent
     }
@@ -250,6 +285,35 @@ impl Driver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mouse_is_only_needed_for_enabled_output_in_the_active_profile() {
+        use crate::model::{Event, Row};
+        let mut settings = Settings::default();
+        settings.profiles[1].rows.push(Row {
+            enabled: true,
+            action: Action::Tap(6),
+            binding: None,
+        });
+        assert!(!needs_mouse(&settings));
+        settings.selected = 1;
+        assert!(needs_mouse(&settings));
+        settings.profiles[1].rows[0].enabled = false;
+        assert!(!needs_mouse(&settings));
+        settings.profiles[1].rows.push(Row {
+            enabled: true,
+            action: Action::Macro(
+                [true, false]
+                    .map(|down| Event {
+                        key: 1,
+                        down,
+                        ms: 5,
+                    })
+                    .into(),
+            ),
+            binding: None,
+        });
+        assert!(needs_mouse(&settings));
+    }
 
     #[test]
     fn main_keypad_and_extended_positions_stay_distinct() {

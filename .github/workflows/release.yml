@@ -1,0 +1,52 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-2025
+    strategy:
+      matrix:
+        variant: [hid, no-driver]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        if: matrix.variant == 'hid'
+        with:
+          dotnet-version: 10.0.x
+      - name: Select .NET 10 SDK
+        if: matrix.variant == 'hid'
+        run: dotnet new globaljson --sdk-version 10.0.100 --roll-forward latestFeature
+      - name: Test and package
+        shell: pwsh
+        run: ./scripts/package.ps1 -Variant ${{ matrix.variant }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macro-${{ matrix.variant }}-x64
+          path: dist/macro-${{ matrix.variant }}-x64.zip
+          if-no-files-found: error
+
+  draft:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macro-*-x64
+          merge-multiple: true
+      - name: Create draft with both Windows builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "$GITHUB_REF_NAME" --notes "Windows x64。HID 版会自动安装或升级 HIDMaestro 并在本机信任驱动签名证书。无驱动版使用系统输入。" \
+            'macro-hid-x64.zip#老情按键 · HIDMaestro 驱动版' \
+            'macro-no-driver-x64.zip#老情按键 · 无驱动版'

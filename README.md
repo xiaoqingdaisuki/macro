@@ -1,10 +1,17 @@
 # 老情按键
 
-一款基于 Rust 编写的 Windows x64 键鼠连发和宏录制工具。单个 EXE 内置 [HIDMaestro 2.4.2](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.2) 和运行环境，无需另装 .NET 或重启电脑。
+一款基于 Rust 编写的 Windows x64 键鼠连发和宏录制工具。提供两个独立的单 EXE 版本，均无需另装 .NET 或重启电脑。
 
-## 首次运行
+| 下载包 | 适用场景 |
+| --- | --- |
+| `macro-hid-x64.zip` | 需要虚拟键鼠，内置 [HIDMaestro 2.4.2](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.2) |
+| `macro-no-driver-x64.zip` | 优先轻量化，使用 Windows SendInput，不包含、安装或调用 HIDMaestro |
 
-双击 EXE 并允许管理员权限。程序会在后台安装或复用 HIDMaestro 的 UMDF2 用户态驱动，创建虚拟键盘和鼠标。安装时 SDK 会在本机生成签名证书，加入计算机的受信任根证书和受信任发布者。此驱动供多个程序共享，旧版可能会被升级。退出时会移除本次创建的虚拟设备，驱动和证书会保留。
+两个版本共用配置。切换版本前请先退出正在运行的实例。无驱动版不会卸载已有的共享驱动。
+
+## 驱动版首次运行
+
+双击 EXE 并允许管理员权限。程序会在后台安装或复用 HIDMaestro 的 UMDF2 用户态驱动，创建虚拟键盘。当前方案首次需要鼠标输出时才创建虚拟鼠标，并保留到程序退出。安装时 SDK 会在本机生成签名证书，加入计算机的受信任根证书和受信任发布者。此驱动供多个程序共享，旧版可能会被升级。退出时会移除本次创建的虚拟设备，驱动和证书会保留。
 
 方案旁显示 **HID** 表示虚拟设备已就绪。显示「准备中」时可立即使用系统输入，驱动就绪后会在一轮动作结束时切换。显示「系统」时可打开「诊断」查看原因。驱动中断会停止连发，重新启用后可用系统输入。程序不会发起电脑重启，也不会安装 USB/IP 主控制器。
 
@@ -22,9 +29,11 @@
 
 配置保存在 `%LOCALAPPDATA%\macro\settings.json`。
 
-## 技术栈
+## 构建和发布
 
-- Rust 2024、Cargo。源码构建需要 Windows x64 Rust 工具链和 .NET 10 SDK。运行 `cargo build --release --locked` 时会下载并校验官方 SDK，也可用 `HIDMAESTRO_ARCHIVE` 指定已下载的 `HIDMaestro-v2.4.2.zip` 路径
-- Win32 和 GDI 绘制界面，Raw Input 按设备区分触发和回放，录制使用低级键鼠钩子
-- Rust 负责时序和按键状态，通过匿名管道调用内置的 HIDMaestro 组件。驱动不可用或按键无法映射时使用 `SendInput`，诊断面板分开统计两种通道
-- Serde 和 `serde_json` 读写本地配置
+使用 Windows x64、Rust 2024 工具链和 PowerShell 7。驱动版额外需要 .NET 10 SDK、Visual Studio 的 C++ 桌面工具和 Windows SDK。NativeAOT 只在构建机运行。构建会校验官方 SDK 的 SHA-256，可用 `HIDMAESTRO_ARCHIVE` 指定本地官方 ZIP。
+
+- `cargo build --release --locked` 默认构建驱动版。
+- `cargo build --release --locked --no-default-features` 仅构建无驱动版，无需 .NET 或驱动 SDK。
+- `./scripts/package.ps1` 在独立的 Cargo 目录里测试、构建两版并输出到 `dist`。也可指定 `-Variant hid` 或 `-Variant no-driver`。
+- 在 GitHub Actions 手动运行 Windows release 可下载构建产物。推送 `v*` 标签时，两个构建都成功后才创建带两份 ZIP 的 Release 草稿，需人工发布。

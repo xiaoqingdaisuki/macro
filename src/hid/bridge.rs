@@ -2,7 +2,11 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, Read, Write},
-    os::windows::{ffi::OsStringExt, io::AsRawHandle, process::CommandExt},
+    os::windows::{
+        ffi::OsStringExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     ptr::null_mut,
@@ -11,16 +15,56 @@ use std::{
     time::{Duration, SystemTime},
 };
 use windows_sys::Win32::{
-    Foundation::{HANDLE, WAIT_TIMEOUT},
-    System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject},
+    Foundation::{DuplicateHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Storage::Compression::*,
+    System::Threading::{
+        CREATE_NO_WINDOW, CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess,
+        WaitForMultipleObjects, WaitForSingleObject,
+    },
     UI::Shell::{CSIDL_PROGRAM_FILES, SHGetFolderPathW},
 };
 
-const EXE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/publish/Macro.Hid.exe"));
+const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bridge.lzms"));
 const START_FAILED: &str = "无法启动 HIDMaestro 组件";
 
+fn unpack() -> io::Result<Vec<u8>> {
+    let mut handle = null_mut();
+    let mut size = 0;
+    unsafe {
+        if CreateDecompressor(COMPRESS_ALGORITHM_LZMS, std::ptr::null(), &mut handle) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Decompress(
+            handle,
+            PACKED.as_ptr().cast(),
+            PACKED.len(),
+            null_mut(),
+            0,
+            &mut size,
+        );
+        if !(1..=64 * 1024 * 1024).contains(&size) {
+            CloseDecompressor(handle);
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut bytes = vec![0u8; size];
+        let ok = Decompress(
+            handle,
+            PACKED.as_ptr().cast(),
+            PACKED.len(),
+            bytes.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        );
+        CloseDecompressor(handle);
+        if ok == 0 || bytes.len() != size {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
+    }
+}
+
 // The bridge runs elevated. Never load a sibling DLL or reuse a directory in
-// a user-writable download/temp location, including for .NET bundle files.
+// a user-writable download/temp location.
 struct RunDir(PathBuf);
 impl RunDir {
     fn create() -> io::Result<Self> {
@@ -64,6 +108,7 @@ pub(super) struct Bridge {
     child: Child,
     input: Option<ChildStdin>,
     replies: Receiver<u8>,
+    ack: OwnedHandle,
     _dir: RunDir,
 }
 impl Bridge {
@@ -71,9 +116,14 @@ impl Bridge {
         self.child.as_raw_handle()
     }
     fn spawn() -> io::Result<Self> {
+        let event = unsafe { CreateEventW(null_mut(), 0, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let ack = unsafe { OwnedHandle::from_raw_handle(event) };
         let dir = RunDir::create()?;
         let exe = dir.0.join("Macro.Hid.exe");
-        fs::write(&exe, EXE)?;
+        fs::write(&exe, unpack()?)?;
         let mut command = Command::new(exe);
         for (name, _) in std::env::vars_os() {
             let key = name.to_string_lossy().to_ascii_uppercase();
@@ -86,7 +136,6 @@ impl Bridge {
         }
         let mut child = command
             .current_dir(&dir.0)
-            .env("DOTNET_BUNDLE_EXTRACT_BASE_DIR", &dir.0)
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,25 +146,53 @@ impl Bridge {
         let (tx, replies) = mpsc::channel();
         thread::spawn(move || {
             let mut byte = [0];
-            while output.read_exact(&mut byte).is_ok() && tx.send(byte[0]).is_ok() {}
+            // Only the two startup replies need the pipe reader.
+            for _ in 0..2 {
+                if output.read_exact(&mut byte).is_err() || tx.send(byte[0]).is_err() {
+                    break;
+                }
+            }
         });
         Ok(Self {
             child,
             input,
             replies,
+            ack,
             _dir: dir,
         })
     }
 
-    pub(super) fn open() -> Result<Self, &'static str> {
+    pub(super) fn open(mouse: bool) -> Result<Self, &'static str> {
         let mut this = Self::spawn().map_err(|_| START_FAILED)?;
         if this.replies.recv_timeout(Duration::from_secs(15)) != Ok(b'P') {
             return Err(START_FAILED);
         }
+        // Give only the child a signal-only handle. The child process owns
+        // that copy until it exits. No globally named synchronization objects.
+        let mut child_event = null_mut();
+        if unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                this.ack.as_raw_handle(),
+                this.handle(),
+                &mut child_event,
+                EVENT_MODIFY_STATE,
+                0,
+                0,
+            )
+        } == 0
+        {
+            return Err(START_FAILED);
+        }
+        let mut init = [b'I'; 9];
+        if mouse {
+            init[0] = b'B';
+        }
+        init[1..].copy_from_slice(&(child_event as u64).to_le_bytes());
         this.input
             .as_mut()
             .unwrap()
-            .write_all(b"I")
+            .write_all(&init)
             .map_err(|_| START_FAILED)?;
         match this.replies.recv_timeout(Duration::from_secs(60)) {
             Ok(b'R') => Ok(this),
@@ -129,11 +206,14 @@ impl Bridge {
     }
 
     // One outstanding report at most. Never retry an ambiguous press.
-    pub(super) fn write(&mut self, packet: &[u8]) -> bool {
+    pub(super) fn write(&mut self, packet: &[u8], timeout_ms: u32) -> bool {
         self.input
             .as_mut()
             .is_some_and(|pipe| pipe.write_all(packet).is_ok())
-            && self.replies.recv_timeout(Duration::from_millis(400)) == Ok(b'A')
+            && unsafe {
+                let handles = [self.ack.as_raw_handle(), self.handle()];
+                WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) == WAIT_OBJECT_0
+            }
     }
 }
 impl Drop for Bridge {

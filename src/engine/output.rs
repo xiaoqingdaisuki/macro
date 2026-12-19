@@ -31,6 +31,7 @@ fn system_send(events: &[INPUT]) -> usize {
     n
 }
 
+#[cfg(feature = "hid")]
 pub(super) fn send(driver: Option<&hid::Shared>, edges: &[(Key, bool)], native: &[INPUT]) -> usize {
     let Some(driver) = driver else {
         return system_send(native);
@@ -56,6 +57,11 @@ pub(super) fn send(driver: Option<&hid::Shared>, edges: &[(Key, bool)], native: 
         total += count;
     }
     total
+}
+
+#[cfg(not(feature = "hid"))]
+pub(super) fn send(_: Option<&hid::Shared>, _: &[(Key, bool)], native: &[INPUT]) -> usize {
+    system_send(native)
 }
 
 // Retry only outstanding releases, never a down or an already accepted up.
