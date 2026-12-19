@@ -50,7 +50,7 @@ try
     // Explicitly exclude the alternate USB/IP host controller on every OS.
     using var context = new HMContext(HMBackend.Umdf2);
     if (!context.IsDriverInstalled && MessageBoxW(0,
-        "允许安装 HIDMaestro 共享驱动并将本机签名证书加入受信任根和受信任发布者吗？\n取消后本次使用系统输入。",
+        "是否安装程序所需的驱动？安装会将本机签名证书加入受信任根和受信任发布者。\n取消后，本次运行将使用系统输入。",
         "老情按键 · 首次安装", 0x00010021) != 1)
     {
         reply.WriteByte((byte)'N');
