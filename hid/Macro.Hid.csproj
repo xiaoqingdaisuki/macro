@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <SelfContained>true</SelfContained>
+    <PublishAot>true</PublishAot>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StackTraceSupport>false</StackTraceSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EventSourceSupport>false</EventSourceSupport>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <ThreadPoolMinThreads>1</ThreadPoolMinThreads>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <DebugType>none</DebugType>
+    <RuntimePackage>$(NuGetPackageRoot)\microsoft.netcore.app.runtime.win-x64\$(BundledNETCoreAppPackageVersion)</RuntimePackage>
+  </PropertyGroup>
+  <ItemGroup>
+    <IlcArg Include="--substitution:$(MaestroDir)\resources.xml" />
+    <Reference Include="HIDMaestro.Core" HintPath="$(MaestroDir)\HIDMaestro.Core.dll" />
+    <EmbeddedResource Include="$(MaestroDir)\LICENSE" LogicalName="HIDMaestro.LICENSE" />
+    <EmbeddedResource Include="$(MaestroDir)\THIRD-PARTY-NOTICES.txt" LogicalName="HIDMaestro.NOTICES" />
+    <EmbeddedResource Include="$(RuntimePackage)\LICENSE.TXT" LogicalName="DotNet.LICENSE" />
+    <EmbeddedResource Include="$(RuntimePackage)\THIRD-PARTY-NOTICES.TXT" LogicalName="DotNet.NOTICES" />
+  </ItemGroup>
+</Project>

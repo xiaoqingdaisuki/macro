@@ -4,6 +4,15 @@ mod chime;
 mod config;
 mod diagnostics;
 mod engine;
+#[cfg(feature = "hid")]
+mod hid;
+#[cfg(not(feature = "hid"))]
+mod hid {
+    // No SDK, driver state or process can be constructed in this build.
+    #[derive(Clone)]
+    pub enum Shared {}
+    pub type Handles = [usize; 2];
+}
 mod hooks;
 mod input;
 mod model;

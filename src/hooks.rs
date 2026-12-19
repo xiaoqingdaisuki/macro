@@ -21,6 +21,7 @@ pub enum Signal {
     Release(Key, u8),
     Emergency,
     Disconnected,
+    DriverLost,
     Recover,
     Cancel,
     Captured(Capture, Hotkey),
@@ -31,6 +32,7 @@ struct Router {
     window: usize,
     controls: Option<[Hotkey; 2]>,
     armed: bool,
+    hid: bool,
     bindings: [Option<Hotkey>; MAX_ROWS],
     watched: [bool; 256],
     capture: Option<Capture>,
@@ -52,6 +54,7 @@ impl Default for Router {
             window: 0,
             controls: None,
             armed: false,
+            hid: false,
             bindings: [None; MAX_ROWS],
             watched: [false; 256],
             capture: None,
@@ -188,8 +191,12 @@ impl Router {
 
 thread_local! {static ROUTER:RefCell<Router>=RefCell::new(Router::default());}
 // Message-only window on the hook thread. No polling or UI-thread forwarding.
-pub struct RawKeyboard(HWND, Vec<usize>);
-impl RawKeyboard {
+pub struct RawDevices {
+    hwnd: HWND,
+    observed: Vec<usize>,
+    buttons: bool,
+}
+impl RawDevices {
     pub fn new() -> Option<Self> {
         use windows_sys::Win32::UI::Input::*;
         unsafe {
@@ -220,15 +227,47 @@ impl RawKeyboard {
                 DestroyWindow(hwnd);
                 return None;
             }
-            Some(Self(hwnd, Vec::new()))
+            Some(Self {
+                hwnd,
+                observed: Vec::new(),
+                buttons: false,
+            })
         }
     }
-    pub fn read(&mut self, msg: &MSG) {
+    // A keyboard-only profile should not wake up for every mouse movement.
+    pub fn watch_buttons(&mut self, needed: bool) -> bool {
         use windows_sys::Win32::UI::Input::*;
-        if msg.hwnd != self.0 {
+        if self.buttons == needed {
+            return true;
+        }
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            dwFlags: if needed {
+                RIDEV_INPUTSINK | RIDEV_DEVNOTIFY
+            } else {
+                RIDEV_REMOVE
+            },
+            hwndTarget: if needed { self.hwnd } else { null_mut() },
+        };
+        if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
+            return false;
+        }
+        self.buttons = needed;
+        true
+    }
+    pub fn read(&mut self, msg: &MSG, own: Option<crate::hid::Handles>) {
+        use windows_sys::Win32::UI::Input::*;
+        if msg.hwnd != self.hwnd {
             return;
         }
         if msg.message == WM_INPUT_DEVICE_CHANGE {
+            if own.is_some_and(|ids| ids.contains(&(msg.lParam as usize))) {
+                if msg.wParam == GIDC_REMOVAL as usize {
+                    ROUTER.with_borrow_mut(|r| r.pending.push_back(Signal::DriverLost));
+                }
+                return;
+            }
             if msg.wParam == GIDC_ARRIVAL as usize {
                 ROUTER.with_borrow_mut(|r| {
                     r.last_hook.fill(None);
@@ -241,12 +280,14 @@ impl RawKeyboard {
                     }
                 });
             }
-            if msg.wParam == GIDC_REMOVAL as usize && self.1.contains(&(msg.lParam as usize)) {
-                self.1.retain(|&device| device != msg.lParam as usize);
+            if msg.wParam == GIDC_REMOVAL as usize && self.observed.contains(&(msg.lParam as usize))
+            {
+                self.observed
+                    .retain(|&device| device != msg.lParam as usize);
                 ROUTER.with_borrow_mut(|r| {
-                    r.physical[8..].fill(false);
-                    r.suppressed[8..].fill(false);
-                    r.triggered[8..].fill(false);
+                    r.physical.fill(false);
+                    r.suppressed.fill(false);
+                    r.triggered.fill(false);
                     r.last_control = Some((msg.time, false));
                     if r.armed || r.capture.is_some() {
                         r.armed = false;
@@ -270,10 +311,33 @@ impl RawKeyboard {
             )
         };
         if n == u32::MAX
-            || n < header + size_of::<RAWKEYBOARD>() as u32
-            || data.header.dwType != RIM_TYPEKEYBOARD
+            || n < header
             || data.header.hDevice.is_null()
+            || own.is_some_and(|ids| ids.contains(&(data.header.hDevice as usize)))
         {
+            return;
+        }
+        if data.header.dwType == RIM_TYPEMOUSE
+            && own.is_some()
+            && n >= header + size_of::<RAWMOUSE>() as u32
+        {
+            let mouse = unsafe { data.data.mouse };
+            let flags = unsafe { mouse.Anonymous.Anonymous.usButtonFlags } & 0x3ff;
+            if flags != 0 && mouse.ulExtraInformation != crate::input::MARKER as u32 {
+                let device = data.header.hDevice as usize;
+                if !self.observed.contains(&device) {
+                    self.observed.push(device);
+                }
+                let mut pt = POINT::default();
+                let fg = unsafe { GetForegroundWindow() };
+                let inside = unsafe {
+                    GetCursorPos(&mut pt) != 0 && GetAncestor(WindowFromPoint(pt), GA_ROOT) == fg
+                };
+                ROUTER.with_borrow_mut(|r| r.raw_buttons(flags, msg.time, fg as usize, inside));
+            }
+            return;
+        }
+        if data.header.dwType != RIM_TYPEKEYBOARD || n < header + size_of::<RAWKEYBOARD>() as u32 {
             return;
         }
         let key = unsafe { data.data.keyboard };
@@ -281,7 +345,7 @@ impl RawKeyboard {
             return;
         }
         let device = data.header.hDevice;
-        if !self.1.contains(&(device as usize)) {
+        if !self.observed.contains(&(device as usize)) {
             let mut bytes = size_of::<RID_DEVICE_INFO>() as u32;
             let mut info = RID_DEVICE_INFO {
                 cbSize: bytes,
@@ -296,7 +360,7 @@ impl RawKeyboard {
             {
                 return;
             }
-            self.1.push(device as usize);
+            self.observed.push(device as usize);
             crate::diagnostics::update(|r| r.devices += 1);
         }
         crate::diagnostics::update(|r| r.raw += 1);
@@ -324,6 +388,21 @@ impl RawKeyboard {
     }
 }
 impl Router {
+    fn raw_buttons(&mut self, mut flags: u16, time: u32, foreground: usize, inside: bool) {
+        if self.capture.is_some() || self.controls.is_none() {
+            return;
+        }
+        while flags != 0 {
+            let bit = flags.trailing_zeros() as usize;
+            flags &= flags - 1;
+            let k = [1, 2, 4, 5, 6][bit / 2];
+            if self.watched[k as usize] || self.physical[k as usize] {
+                self.source = "Raw Input";
+                self.route(k, bit.is_multiple_of(2), time, foreground, inside);
+                self.source = "键鼠钩子";
+            }
+        }
+    }
     fn raw_key(&mut self, k: Key, down: bool, time: u32, foreground: impl FnOnce() -> usize) {
         let i = k as usize;
         let adding = self.capture == Some(Capture::Add);
@@ -333,6 +412,14 @@ impl Router {
                 || (!self.watched[i] && !self.physical[i])))
             || !valid(k)
         {
+            return;
+        }
+        // Low-level hooks have no device ID. With virtual hardware live, the
+        // filtered Raw Input stream is authoritative outside the recorder.
+        if self.hid && !adding {
+            self.source = "Raw Input";
+            self.route(k, down, time, foreground(), true);
+            self.source = "键鼠钩子";
             return;
         }
         // A queued raw message can arrive after a newer hook transition.
@@ -363,18 +450,22 @@ impl Router {
         self.source = "键鼠钩子";
     }
 }
-impl Drop for RawKeyboard {
+impl Drop for RawDevices {
     fn drop(&mut self) {
         use windows_sys::Win32::UI::Input::*;
-        let device = RAWINPUTDEVICE {
+        let devices = [6, 2].map(|usage| RAWINPUTDEVICE {
             usUsagePage: 1,
-            usUsage: 6,
+            usUsage: usage,
             dwFlags: RIDEV_REMOVE,
             hwndTarget: null_mut(),
-        };
+        });
         unsafe {
-            RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
-            DestroyWindow(self.0);
+            RegisterRawInputDevices(
+                devices.as_ptr(),
+                1 + self.buttons as u32,
+                size_of::<RAWINPUTDEVICE>() as u32,
+            );
+            DestroyWindow(self.hwnd);
         }
     }
 }
@@ -524,6 +615,8 @@ unsafe extern "system" fn pointer(n: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 
 #[derive(Default)]
 pub struct Hooks {
+    pub devices: Option<crate::hid::Handles>,
+    pub raw_buttons: bool,
     #[cfg(test)]
     pub simulated_failures: u8,
     registered: [Option<Hotkey>; 2],
@@ -558,8 +651,8 @@ impl Hooks {
         let fg = unsafe { GetForegroundWindow() } as usize;
         Some(Signal::Enable(i == 0, fg != 0 && fg != window))
     }
-    // Register only unmodified function keys. Other combinations
-    // retain the physical key tracking and suppression of the low-level hooks.
+    // With Raw Input, reserve keyboard controls through Windows as the
+    // low-level hook cannot suppress them by device. Never reserve F12.
     fn register_controls(&mut self, keys: [Hotkey; 2]) {
         // A conflict on the stop key must not unregister the start key.
         if self.registered == keys.map(Some) {
@@ -567,9 +660,20 @@ impl Hooks {
         }
         self.unregister();
         for (i, h) in keys.into_iter().enumerate() {
-            if h.mods == 0 && (112..=135).contains(&h.key) && h.key != F12 {
-                if unsafe { RegisterHotKey(null_mut(), i as i32 + 1, MOD_NOREPEAT, h.key.into()) }
-                    != 0
+            let keyboard = !mouse(h.key) && h.key != PAD_ENTER;
+            if h.key != F12
+                && (self.devices.is_some() && keyboard
+                    || h.mods == 0 && (112..=135).contains(&h.key))
+            {
+                let modifiers = (h.mods & 3) << 1 | (h.mods & 4) >> 2 | (h.mods & 8);
+                if unsafe {
+                    RegisterHotKey(
+                        null_mut(),
+                        i as i32 + 1,
+                        MOD_NOREPEAT | u32::from(modifiers),
+                        h.key.into(),
+                    )
+                } != 0
                 {
                     self.registered[i] = Some(h);
                 } else {
@@ -595,15 +699,17 @@ impl Hooks {
             self.simulated_failures = self.simulated_failures.saturating_sub(1);
             return success;
         }
-        // A recorded macro may emit a control key. Do not reserve that output
-        // through RegisterHotKey while playing; injected events are ignored by the hook.
+        // A global hotkey carries no device ID. Avoid reserving a key that
+        // can return through the virtual keyboard, even with other modifiers.
         let p = &s.profiles[s.selected];
         let may_emit_control = enabled
             && p.rows
                 .iter()
                 .filter(|r| r.enabled)
                 .any(|r| match &r.action {
-                    Action::Tap(_) => false,
+                    Action::Tap(k) => {
+                        self.devices.is_some() && s.controls.iter().any(|c| c.key == *k)
+                    }
                     Action::Macro(events) => events
                         .iter()
                         .any(|event| s.controls.iter().any(|c| c.key == event.key)),
@@ -653,10 +759,11 @@ impl Hooks {
         }
         ROUTER.with_borrow_mut(|r| {
             r.window = window;
-            if r.capture != capture || r.armed != enabled {
+            if r.capture != capture || r.armed != enabled || r.hid != self.devices.is_some() {
                 r.suspect_up.fill(false);
                 r.missed = 0;
             }
+            r.hid = self.devices.is_some();
             r.controls = controls;
             r.armed = enabled;
             r.watched = outputs;
@@ -673,6 +780,10 @@ impl Hooks {
             }
             r.capture = capture;
         });
+        let use_hooks = self.devices.is_none() || capture.is_some();
+        self.raw_buttons = pointer_needed && !use_hooks;
+        let keys = keys && use_hooks;
+        let pointer_needed = pointer_needed && use_hooks;
         unsafe {
             let module = GetModuleHandleW(null_mut());
             for (slot, needed, id, proc) in [
@@ -726,6 +837,53 @@ impl Drop for Hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn driver_input_keeps_hold_and_repress_without_hook_recovery() {
+        let mut r = Router {
+            hid: true,
+            armed: true,
+            window: 1,
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        r.watched[49] = true;
+        r.bindings[0] = Some(Hotkey { key: 49, mods: 0 });
+        for time in 10..15 {
+            r.raw_key(49, true, time, || 2);
+            r.raw_key(49, true, time, || 2);
+            r.raw_key(49, false, time, || 2);
+            assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
+            assert!(matches!(
+                r.pending.pop_front(),
+                Some(Signal::Release(49, 0))
+            ));
+            assert!(r.pending.is_empty());
+        }
+        assert_eq!(r.missed, 0);
+    }
+
+    #[test]
+    fn raw_mouse_uses_button_edges_and_never_duplicates_recording() {
+        let mut r = Router {
+            hid: true,
+            armed: true,
+            window: 1,
+            controls: Some(Settings::default().controls),
+            ..Default::default()
+        };
+        for (i, key) in [1, 2, 4, 5, 6].into_iter().enumerate() {
+            r.watched[key as usize] = true;
+            r.bindings[i] = Some(Hotkey { key, mods: 0 });
+            r.raw_buttons(3 << (2 * i), 1, 2, true);
+            assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(j, 2)) if i == j));
+            assert!(matches!(r.pending.pop_front(), Some(Signal::Release(k, 0)) if key == k));
+        }
+        r.raw_buttons(3, 2, 2, false);
+        r.capture = Some(Capture::Record);
+        r.raw_buttons(3, 3, 1, true);
+        assert!(r.pending.is_empty());
+    }
+
     #[test]
     fn mouse_binding_does_not_capture_clicks_outside_target() {
         let mut r = Router {
@@ -869,7 +1027,9 @@ mod tests {
     #[test]
     fn raw_registration_can_be_recreated() {
         for _ in 0..3 {
-            drop(RawKeyboard::new().expect("keyboard registration"));
+            let mut raw = RawDevices::new().expect("keyboard registration");
+            assert!(raw.watch_buttons(true));
+            assert!(raw.watch_buttons(false));
         }
     }
     #[test]

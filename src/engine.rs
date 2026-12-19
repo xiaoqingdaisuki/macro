@@ -1,5 +1,6 @@
 use crate::{
     diagnostics::{self, update},
+    hid,
     hooks::{self, Capture, Hooks, Signal},
     input::input,
     model::*,
@@ -32,6 +33,8 @@ pub enum Command {
 pub enum Notice {
     Snapshot(diagnostics::Report),
     RawKeyboard(bool),
+    #[cfg(feature = "hid")]
+    Backend(hid::Status),
     Disarmed,
     Enable(bool, bool),
     Progress(Event),
@@ -48,25 +51,34 @@ pub struct Worker {
     tx: Sender<Command>,
     pub rx: Receiver<Notice>,
     handle: Option<thread::JoinHandle<()>>,
+    setup: Option<thread::JoinHandle<()>>,
 }
 
 impl Worker {
     pub fn finished(&self) -> bool {
         self.handle.as_ref().is_none_or(|h| h.is_finished())
     }
-    pub fn new(window: usize) -> Self {
+    pub fn new(window: usize, _settings: &Settings) -> Self {
+        #[cfg(feature = "hid")]
+        let with_mouse = hid::needs_mouse(_settings);
         let (tx, commands) = mpsc::channel();
         let (notices, rx) = mpsc::channel();
         let (ready, id) = mpsc::sync_channel(1);
+        #[cfg(feature = "hid")]
+        let (opened, driver) = mpsc::channel();
         let handle = thread::spawn(move || {
             let failure = notices.clone();
             let result = std::panic::catch_unwind(move || unsafe {
                 let mut msg = MSG::default();
                 PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE);
-                let _ = ready.send(GetCurrentThreadId());
                 let mut engine = Engine::new(window, notices);
-                let mut raw = hooks::RawKeyboard::new().or_else(hooks::RawKeyboard::new);
+                let mut raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
+                let _ = ready.send((GetCurrentThreadId(), raw.is_some()));
                 engine.notify(Notice::RawKeyboard(raw.is_some()));
+                #[cfg(feature = "hid")]
+                if raw.is_none() {
+                    engine.notify(Notice::Backend(hid::Status::System("Raw Input 不可用")));
+                }
                 let mut timer = Timer::new();
                 loop {
                     for _ in 0..128 {
@@ -84,9 +96,9 @@ impl Worker {
                             }
                         } else {
                             if matches!(msg.message, WM_INPUT | WM_INPUT_DEVICE_CHANGE)
-                                && let Some(keyboard) = &mut raw
+                                && let Some(devices) = &mut raw
                             {
-                                keyboard.read(&msg);
+                                devices.read(&msg, engine.hooks.devices);
                             }
                             DispatchMessageW(&msg);
                         }
@@ -105,19 +117,48 @@ impl Worker {
                                 drop(raw.take());
                             }
                             if old != 0 && engine.paused == 0 {
-                                raw = hooks::RawKeyboard::new().or_else(hooks::RawKeyboard::new);
+                                raw = hooks::RawDevices::new().or_else(hooks::RawDevices::new);
                                 engine.notify(Notice::RawKeyboard(raw.is_some()));
+                                #[cfg(feature = "hid")]
+                                if let Some(driver) = &engine.driver
+                                    && (raw.is_none() || !driver.borrow().connected())
+                                {
+                                    engine.driver_lost();
+                                }
                             }
                         } else if engine.paused == 0 {
                             engine.apply(cmd);
                         }
                     }
+                    // A held toggle may have started during deployment. Switch
+                    // at a cycle boundary, never between a press and release.
+                    #[cfg(feature = "hid")]
+                    if engine.paused == 0
+                        && engine
+                            .play
+                            .as_ref()
+                            .is_none_or(|run| run.cursor == 0 && run.held_len == 0)
+                        && engine.capture.is_none()
+                        && let Ok(result) = driver.try_recv()
+                    {
+                        engine.connect(result, raw.is_some());
+                    }
+                    if let Some(devices) = &mut raw
+                        && !devices.watch_buttons(engine.hooks.raw_buttons)
+                    {
+                        engine.driver_lost();
+                    }
                     if !engine.release_fault() {
                         engine.tick();
                         engine.release_fault();
                     }
-                    let due = engine.deadline();
-                    timer.wait(due);
+                    #[cfg(feature = "hid")]
+                    let process = engine.driver.as_ref().map(|d| d.borrow().process());
+                    #[cfg(not(feature = "hid"))]
+                    let process = None;
+                    if timer.wait(engine.deadline(), process) {
+                        engine.driver_lost();
+                    }
                 }
             });
             if result.is_err() {
@@ -127,11 +168,24 @@ impl Worker {
                 }
             }
         });
+        let (id, _registered) = id.recv().unwrap_or_default();
+        // Keep driver deployment off both the UI and the input thread.
+        #[cfg(not(feature = "hid"))]
+        let setup = None;
+        #[cfg(feature = "hid")]
+        let setup = _registered.then(|| {
+            thread::spawn(move || {
+                if opened.send(hid::Driver::open(with_mouse)).is_ok() {
+                    unsafe { PostThreadMessageW(id, WM_APP, 0, 0) };
+                }
+            })
+        });
         Self {
-            id: id.recv().unwrap_or_default(),
+            id,
             tx,
             rx,
             handle: Some(handle),
+            setup,
         }
     }
     pub fn send(&self, cmd: Command) {
@@ -146,6 +200,9 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.send(Command::Quit);
         if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.setup.take() {
             let _ = h.join();
         }
     }
@@ -177,12 +234,13 @@ impl Timer {
             Self(h, None)
         }
     }
-    fn wait(&mut self, due: Option<Instant>) {
+    // Returning true means the bridge exited, even during a long hold or idle.
+    fn wait(&mut self, due: Option<Instant>, process: Option<HANDLE>) -> bool {
         let (mut count, mut timeout) = (0, INFINITE);
         if let Some(due) = due {
             let d = due.saturating_duration_since(Instant::now());
             if d.is_zero() {
-                return;
+                return false;
             }
             let ticks = -(d.as_nanos().div_ceil(100) as i64);
             if self.1 == Some(due)
@@ -200,20 +258,24 @@ impl Timer {
                 CancelWaitableTimer(self.0);
             }
         }
-        // No timeout and no active periodic timer while idle.
-        unsafe {
-            if MsgWaitForMultipleObjectsEx(
-                count,
-                &self.0,
+        // Wait on the process along with the timer, without idle polling.
+        let mut handles = [self.0, null_mut()];
+        if let Some(process) = process {
+            handles[count as usize] = process;
+        }
+        let event = unsafe {
+            MsgWaitForMultipleObjectsEx(
+                count + u32::from(process.is_some()),
+                handles.as_ptr(),
                 timeout,
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
-            ) == WAIT_OBJECT_0
-                && count == 1
-            {
-                self.1 = None;
-            }
+            )
+        };
+        if event == WAIT_OBJECT_0 && count == 1 {
+            self.1 = None;
         }
+        process.is_some() && event == WAIT_OBJECT_0 + count
     }
 }
 impl Drop for Timer {
@@ -239,6 +301,7 @@ struct Engine {
     enabled: bool,
     listen: bool,
     play: Option<Playback>,
+    driver: Option<hid::Shared>,
     cached: Option<Rc<Plan>>,
     capture: Option<Capture>,
     recorder: Recorder,
@@ -256,6 +319,7 @@ impl Engine {
             enabled: false,
             listen: false,
             play: None,
+            driver: None,
             cached: None,
             capture: None,
             recorder: Recorder::default(),
@@ -270,7 +334,56 @@ impl Engine {
             PostMessageW(self.window as HWND, CHANGED, 0, 0);
         }
     }
+    #[cfg(feature = "hid")]
+    fn connect(&mut self, result: Result<hid::Driver, &'static str>, registered: bool) {
+        let status = match result.and_then(|mut driver| {
+            if !registered || !driver.connected() {
+                return Err("无法隔离虚拟设备输入");
+            }
+            driver.prepare(&self.settings)?;
+            Ok(driver)
+        }) {
+            Ok(driver) => {
+                self.hooks.devices = Some(driver.handles);
+                self.driver = Some(Rc::new(std::cell::RefCell::new(driver)));
+                if let Some(run) = self.play.as_mut() {
+                    run.driver = self.driver.clone();
+                }
+                self.configure();
+                hid::Status::Active
+            }
+            Err(reason) => hid::Status::System(reason),
+        };
+        self.notify(Notice::Backend(status));
+    }
+    #[cfg(not(feature = "hid"))]
+    fn driver_lost(&mut self) {
+        unreachable!("no driver process")
+    }
+    #[cfg(feature = "hid")]
+    fn driver_lost(&mut self) {
+        if self.driver.is_none() {
+            return;
+        }
+        self.reset();
+        self.enabled = false;
+        self.hooks.rebuild();
+        self.hooks.devices = None;
+        self.driver = None;
+        output::take_fault();
+        self.configure();
+        self.notify(Notice::Disarmed);
+        self.notify(Notice::Backend(hid::Status::System(
+            "HIDMaestro 连接已断开",
+        )));
+        self.notify(Notice::Idle(Some("HID 断开，重新启用后使用系统输入")));
+    }
     fn release_fault(&mut self) -> bool {
+        #[cfg(feature = "hid")]
+        if self.driver.as_ref().is_some_and(|d| d.borrow().failed) {
+            self.driver_lost();
+            return true;
+        }
         if !output::take_fault() {
             return false;
         }
@@ -396,6 +509,14 @@ impl Engine {
                 self.listen = listen;
                 self.settings = s;
                 self.enabled = enabled;
+                #[cfg(feature = "hid")]
+                if let Some(driver) = &self.driver {
+                    let result = driver.borrow_mut().prepare(&self.settings);
+                    match result {
+                        Ok(ids) => self.hooks.devices = Some(ids),
+                        Err(_) => return self.driver_lost(),
+                    }
+                }
             }
             Command::Capture(mode, recorder) => {
                 self.recorder = recorder;
@@ -436,7 +557,11 @@ impl Engine {
             r.pid = pid;
             r.stop = "";
         });
-        let mut next = Playback::new(self.cached.as_ref().unwrap().clone(), target);
+        let mut next = Playback::new(
+            self.cached.as_ref().unwrap().clone(),
+            target,
+            self.driver.clone(),
+        );
         if let Some(mut old) = self.play.take() {
             next.inherit(&mut old);
         }
@@ -445,6 +570,7 @@ impl Engine {
     }
     fn signal(&mut self, signal: Signal) {
         match signal {
+            Signal::DriverLost => self.driver_lost(),
             Signal::Recover if self.listen && self.capture.is_none() => {
                 if self
                     .last_repair
@@ -526,7 +652,7 @@ impl Engine {
             Signal::Emergency | Signal::Disconnected => {
                 update(|r| {
                     r.stop = if matches!(signal, Signal::Disconnected) {
-                        "键盘断开，已停用"
+                        "键鼠设备断开，已停用"
                     } else {
                         "紧急停用"
                     }
@@ -648,6 +774,24 @@ mod tests {
         });
         e
     }
+    #[cfg(feature = "hid")]
+    #[test]
+    fn unavailable_driver_keeps_first_launch_usable() {
+        let mut e = engine(false);
+        let (tx, rx) = mpsc::channel();
+        e.tx = tx;
+        e.connect(Err("测试失败"), true);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Notice::Backend(hid::Status::System("测试失败"))
+        ));
+        assert!(e.driver.is_none() && e.hooks.devices.is_none());
+        e.signal(Signal::Trigger(0, 1));
+        assert!(e.play.as_mut().unwrap().advance());
+        e.stop(None);
+        SENT.with_borrow(|s| assert_eq!(s.len(), 2));
+    }
+
     #[test]
     fn recovery_is_rate_limited_and_stops_after_three_failures() {
         update(|r| *r = Default::default());
@@ -705,7 +849,7 @@ mod tests {
         update(|r| *r = Default::default());
         let mut e = engine(false);
         NEXT_LIMIT.set(0);
-        output::release(&mut [65, 66]);
+        output::release(None, &mut [65, 66]);
         assert!(!e.release_fault());
         SENT.with_borrow(|s| unsafe {
             assert_eq!(s.len(), 2);
@@ -713,7 +857,7 @@ mod tests {
             assert_eq!(s[1].Anonymous.ki.wScan, input(66, false).Anonymous.ki.wScan);
         });
         REJECT.set(true);
-        output::release(&mut [65]);
+        output::release(None, &mut [65]);
         REJECT.set(false);
         assert!(e.release_fault());
         assert!(!e.enabled && !e.release_fault());
@@ -739,7 +883,7 @@ mod tests {
                 let mut e = engine(false);
                 let p = &mut Arc::make_mut(&mut e.settings).profiles[0];
                 p.rows[0].action = Action::Tap(digit);
-                let mut run = Playback::new(Rc::new(Plan::new(p, 1, 1)), 1);
+                let mut run = Playback::new(Rc::new(Plan::new(p, 1, 1)), 1, None);
                 assert!(run.advance());
                 if !interrupted {
                     assert!(run.advance());
@@ -1114,7 +1258,7 @@ mod tests {
         let mut released = None;
         while times.len() < 501 {
             while Instant::now() < run.due {
-                timer.wait(Some(run.due));
+                timer.wait(Some(run.due), None);
             }
             let now = Instant::now();
             if run.cursor == 0 {

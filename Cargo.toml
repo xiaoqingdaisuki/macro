@@ -8,6 +8,14 @@ license = "MIT"
 name = "老情按键"
 path = "src/main.rs"
 
+[features]
+default = ["hid"]
+hid = [
+    "dep:windows-sys",
+    "windows-sys/Win32_Devices_HumanInterfaceDevice",
+    "windows-sys/Win32_Storage_Compression",
+]
+
 [dependencies]
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -22,6 +30,7 @@ windows-sys = { version = "0.101", features = [
 
 [build-dependencies]
 embed-manifest = "1"
+windows-sys = { version = "0.101", optional = true, features = ["Win32_Storage_Compression"] }
 
 [profile.release]
 opt-level = "z"

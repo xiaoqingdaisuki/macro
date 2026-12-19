@@ -6,6 +6,7 @@ pub(super) struct Plan {
     native: Vec<INPUT>,
     emits: [bool; 256],
     macro_sequence: bool,
+    one_ms_taps: bool,
     chord: bool,
     pub(super) seq: Sequence,
 }
@@ -29,15 +30,18 @@ impl Plan {
             seq,
             pid,
             macro_sequence,
+            one_ms_taps: !macro_sequence && p.interval == 1,
             chord: p.simultaneous && !macro_sequence,
         }
     }
 }
 pub(super) struct Playback {
+    pub(super) driver: Option<hid::Shared>,
     pub(super) mask: u64,
     pub(super) target: usize,
     pub(super) plan: Rc<Plan>,
     pub(super) cursor: usize,
+    resume_edge: usize,
     pub(super) due: Instant,
     // Validated sequences never press a virtual key twice without releasing it.
     held: [Key; 256],
@@ -48,12 +52,14 @@ pub(super) struct Playback {
     pub(super) check_at: Instant,
 }
 impl Playback {
-    pub(super) fn new(plan: Rc<Plan>, target: usize) -> Self {
+    pub(super) fn new(plan: Rc<Plan>, target: usize, driver: Option<hid::Shared>) -> Self {
         Self {
+            driver,
             mask: plan.mask,
             target,
             plan,
             cursor: 0,
+            resume_edge: 0,
             due: Instant::now(),
             held: [0; 256],
             borrowed: [false; 256],
@@ -98,7 +104,11 @@ impl Playback {
             return true;
         }
         let native = &self.plan.native[range.clone()];
-        let n = output::send(native);
+        let n = output::send(
+            self.driver.as_ref(),
+            &self.plan.seq.edges[range.clone()],
+            native,
+        );
         let complete = n == native.len();
         self.submitted |= n > 0;
         for i in range.take(n) {
@@ -113,7 +123,24 @@ impl Playback {
         complete
     }
     pub(super) fn advance(&mut self) -> bool {
-        let range = self.plan.seq.bounds(self.cursor);
+        let mut range = self.plan.seq.bounds(self.cursor);
+        let step_end = range.end;
+        // Each direction change may wait for a hardware report. Yield to the
+        // message pump during long zero-delay recordings so stop/focus changes
+        // do not have to wait for as many as 1024 reports.
+        if self.driver.is_some() && self.plan.one_ms_taps {
+            // SendInput batches both edges at 1 ms. HIDMaestro requires two
+            // separate reports at least 1 ms apart. Let our waitable timer
+            // sleep between them instead of spinning in the SDK.
+            if self.resume_edge == 0 {
+                range.end = range.start + range.len() / 2;
+            } else {
+                range.start = self.resume_edge;
+            }
+        } else if self.driver.is_some() && self.plan.macro_sequence {
+            range.start = range.start.max(self.resume_edge);
+            range.end = step_end.min(range.start + 16);
+        }
         let mut start = range.start;
         if self.inherited || self.plan.macro_sequence {
             for i in range.clone() {
@@ -125,7 +152,8 @@ impl Playback {
                     self.borrowed[k] = hooks::physically_held(key);
                     self.borrowed[k]
                 } else {
-                    std::mem::take(&mut self.borrowed[k]) || hooks::physically_held(key)
+                    std::mem::take(&mut self.borrowed[k])
+                        || (!self.uses_hid(key) && hooks::physically_held(key))
                 };
                 if skip {
                     if !self.submit_range(start..i) {
@@ -142,6 +170,15 @@ impl Playback {
         if !self.submit_range(start..range.end) {
             return false;
         }
+        if range.end < step_end {
+            self.resume_edge = range.end;
+            self.due = Instant::now();
+            if self.plan.one_ms_taps {
+                self.due += Duration::from_millis(1);
+            }
+            return true;
+        }
+        self.resume_edge = 0;
         let seq = &self.plan.seq;
         let gap = Duration::from_millis(seq.steps[self.cursor].gap.into());
         let now = Instant::now();
@@ -153,8 +190,21 @@ impl Playback {
         self.cursor = (self.cursor + 1) % seq.steps.len();
         true
     }
+    #[cfg(feature = "hid")]
+    fn uses_hid(&self, k: Key) -> bool {
+        self.driver
+            .as_ref()
+            .is_some_and(|driver| driver.borrow().supports(k))
+    }
+    #[cfg(not(feature = "hid"))]
+    fn uses_hid(&self, _: Key) -> bool {
+        false
+    }
     pub(super) fn can_check(&self, k: Key) -> bool {
-        !self.plan.emits[k as usize] || self.held[..self.held_len].contains(&k)
+        // GetAsyncKeyState merges physical and virtual keyboards. Only the
+        // device-specific Raw Input break can end a held HID trigger.
+        !self.plan.emits[k as usize]
+            || (!self.uses_hid(k) && self.held[..self.held_len].contains(&k))
     }
     pub(super) fn pointer_outside(&self) -> bool {
         if !self.plan.seq.steps[self.cursor].mouse_down {
@@ -172,11 +222,13 @@ impl Drop for Playback {
         if self.plan.macro_sequence {
             for i in (0..self.held_len).rev() {
                 let key = self.held[i];
-                if hooks::physically_held(key) {
+                // A down we submitted to our virtual device must be cleared on
+                // that same device even when another keyboard now holds it.
+                if !self.uses_hid(key) && hooks::physically_held(key) {
                     self.relinquish(key);
                 }
             }
         }
-        output::release(&mut self.held[..self.held_len]);
+        output::release(self.driver.as_ref(), &mut self.held[..self.held_len]);
     }
 }

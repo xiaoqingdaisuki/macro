@@ -1,6 +1,19 @@
 # 老情按键
 
-一款基于 Rust 编写的 Windows x64 键鼠连发和宏录制工具。单个 EXE 即可运行，无需安装任何驱动或注入 DLL。
+一款基于 Rust 编写的 Windows x64 键鼠连发和宏录制工具。提供两个独立的单 EXE 版本，均无需另装 .NET 或重启电脑。
+
+| 下载包 | 适用场景 |
+| --- | --- |
+| `macro-hid-x64.zip` | 需要虚拟键鼠，内置 [HIDMaestro 2.4.2](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.4.2) |
+| `macro-no-driver-x64.zip` | 优先轻量化，使用 Windows SendInput，不包含、安装或调用 HIDMaestro |
+
+两个版本共用配置。切换版本前请先退出正在运行的实例。无驱动版不会卸载已有的共享驱动。
+
+## 驱动版首次运行
+
+双击 EXE 并允许管理员权限。程序会在后台安装或复用 HIDMaestro 的 UMDF2 用户态驱动，创建虚拟键盘。当前方案首次需要鼠标输出时才创建虚拟鼠标，并保留到程序退出。安装时 SDK 会在本机生成签名证书，加入计算机的受信任根证书和受信任发布者。此驱动供多个程序共享，旧版可能会被升级。退出时会移除本次创建的虚拟设备，驱动和证书会保留。
+
+方案旁显示 **HID** 表示虚拟设备已就绪。显示「准备中」时可立即使用系统输入，驱动就绪后会在一轮动作结束时切换。显示「系统」时可打开「诊断」查看原因。驱动中断会停止连发，重新启用后可用系统输入。程序不会发起电脑重启，也不会安装 USB/IP 主控制器。
 
 ## 快速上手
 
@@ -11,13 +24,16 @@
 ## 功能
 
 - **独立连发**　支持键盘、鼠标左键、中键、右键及两个侧键。只连发实际触发的键，多个键可同时执行或按列表顺序轮流执行。
-- **四套方案**　仅当前方案生效。默认同时执行，间隔 5 ms，可点击数字修改为 1–60000 ms。切换前台窗口会停止当前连发。
+- **四套方案**　仅当前方案生效。默认同时执行，间隔 5 ms，可点击数字修改为 1–60000 ms。间隔为目标值，HID 按下和松开各需要一份报告，实际连发周期可能超过 1 ms。切换前台窗口会停止当前连发。
 - **录制宏命令**　点击「录制宏命令」，在工具窗口内操作。结束录制后可编辑按键和间隔，绑定独立快捷键，再点击「确定」保存。单次最多录制 60 秒或 1024 个事件。
 
 配置保存在 `%LOCALAPPDATA%\macro\settings.json`。
 
-## 技术栈
+## 构建和发布
 
-- Rust 2024、Cargo
-- `windows-sys` 调用 Win32 和 GDI 绘制界面，使用低级键鼠钩子、可等待计时器和 `SendInput` 处理输入与回放
-- Serde 和 `serde_json` 读写本地配置
+使用 Windows x64、Rust 2024 工具链和 PowerShell 7。驱动版额外需要 .NET 10 SDK、Visual Studio 的 C++ 桌面工具和 Windows SDK。NativeAOT 只在构建机运行。构建会校验官方 SDK 的 SHA-256，可用 `HIDMAESTRO_ARCHIVE` 指定本地官方 ZIP。
+
+- `cargo build --release --locked` 默认构建驱动版。
+- `cargo build --release --locked --no-default-features` 仅构建无驱动版，无需 .NET 或驱动 SDK。
+- `./scripts/package.ps1` 在独立的 Cargo 目录里测试、构建两版并输出到 `dist`。也可指定 `-Variant hid` 或 `-Variant no-driver`。
+- 在 GitHub Actions 手动运行 Windows release 可下载构建产物。推送 `v*` 标签时，两个构建都成功后才创建带两份 ZIP 的 Release 草稿，需人工发布。
