@@ -27,6 +27,22 @@ use windows_sys::Win32::{
 const PACKED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bridge.lzms"));
 const START_FAILED: &str = "无法启动 HIDMaestro 组件";
 
+pub fn uninstall() -> io::Result<i32> {
+    let mut helper = Bridge::spawn()?;
+    if helper.replies.recv_timeout(Duration::from_secs(15)) != Ok(b'P') {
+        return Err(io::Error::other(START_FAILED));
+    }
+    helper.input.take().unwrap().write_all(b"U")?;
+    // Uninstallation may take minutes. Never terminate an in-flight removal.
+    let result = helper.child.wait()?.code().unwrap_or(1);
+    let path = helper._dir.0.clone();
+    drop(helper);
+    if path.try_exists()? {
+        fs::remove_dir_all(path)?;
+    }
+    Ok(result)
+}
+
 fn unpack() -> io::Result<Vec<u8>> {
     let mut handle = null_mut();
     let mut size = 0;
@@ -196,6 +212,7 @@ impl Bridge {
             .map_err(|_| START_FAILED)?;
         match this.replies.recv_timeout(Duration::from_secs(60)) {
             Ok(b'R') => Ok(this),
+            Ok(b'N') => Err("已取消安装"),
             Ok(b'S') => Err("系统策略不允许安装 UMDF2 驱动"),
             Ok(b'U') => Err("驱动需要管理员权限"),
             Ok(b'D') => Err("HIDMaestro 驱动安装失败"),

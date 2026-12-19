@@ -9,26 +9,15 @@ pub(super) fn take_fault() -> bool {
 
 fn system_send(events: &[INPUT]) -> usize {
     #[cfg(not(test))]
-    let n = unsafe {
-        SetLastError(0);
+    unsafe {
         SendInput(
             events.len() as u32,
             events.as_ptr(),
             size_of::<INPUT>() as i32,
         ) as usize
-    };
+    }
     #[cfg(test)]
-    let n = super::tests::submit(events);
-    let failure = (n != events.len()).then(|| unsafe { GetLastError() });
-    update(|r| {
-        if failure.is_some() {
-            r.input_error = failure;
-        }
-        r.accepted += n as u64;
-        r.system += n as u64;
-        r.rejected += (events.len() - n) as u64;
-    });
-    n
+    super::tests::submit(events)
 }
 
 #[cfg(feature = "hid")]
@@ -40,14 +29,7 @@ pub(super) fn send(driver: Option<&hid::Shared>, edges: &[(Key, bool)], native: 
     while total < edges.len() {
         let rest = &edges[total..];
         let count = if driver.borrow().supports(rest[0].0) {
-            let sent = driver.borrow_mut().submit(rest);
-            update(|r| {
-                r.accepted += sent as u64;
-                if sent == 0 {
-                    r.rejected += rest.len() as u64;
-                }
-            });
-            sent
+            driver.borrow_mut().submit(rest)
         } else {
             system_send(&native[total..=total])
         };
@@ -84,7 +66,6 @@ pub(super) fn release(driver: Option<&hid::Shared>, held: &mut [Key]) {
         pending = failed;
     }
     if pending != 0 {
-        update(|r| r.release_failures += pending as u64);
         FAULT.set(true);
     }
 }

@@ -16,7 +16,7 @@ pub enum Capture {
 }
 
 pub enum Signal {
-    Enable(bool, bool),
+    Enable(bool),
     Trigger(usize, usize),
     Release(Key, u8),
     Emergency,
@@ -41,7 +41,6 @@ struct Router {
     last_hook_up: [Option<u32>; 256],
     missed: u8,
     last_control: Option<(u32, bool)>,
-    source: &'static str,
     suppressed: [bool; 256],
     triggered: [bool; 256],
     suspect_up: [bool; 256],
@@ -63,7 +62,6 @@ impl Default for Router {
             last_hook_up: [None; 256],
             missed: 0,
             last_control: None,
-            source: "键鼠钩子",
             suppressed: [false; 256],
             triggered: [false; 256],
             suspect_up: [false; 256],
@@ -72,22 +70,18 @@ impl Default for Router {
     }
 }
 impl Router {
-    fn control(&mut self, time: u32, on: bool, background: bool) {
+    fn control(&mut self, time: u32, on: bool) {
         // WM_HOTKEY is prioritized ahead of older WM_INPUT messages.
         // At equal timestamps a stop takes precedence over a start.
         if let Some((last, was_on)) = self.last_control {
             let age = last.wrapping_sub(time);
             if (1..60_000).contains(&age) || (age == 0 && (!was_on || on)) {
-                crate::diagnostics::update(|r| r.duplicates += 1);
                 return;
             }
         }
         self.last_control = Some((time, on));
-        if on {
-            crate::diagnostics::update(|r| r.source = self.source);
-        }
         self.armed = on;
-        self.pending.push_back(Signal::Enable(on, background));
+        self.pending.push_back(Signal::Enable(on));
     }
     fn mods(&self) -> u8 {
         [91, 92, 160, 161, 162, 163, 164, 165]
@@ -98,9 +92,6 @@ impl Router {
     fn route(&mut self, k: Key, down: bool, time: u32, foreground: usize, inside: bool) -> bool {
         let i = k as usize;
         if std::mem::replace(&mut self.physical[i], down) == down {
-            if self.watched[i] {
-                crate::diagnostics::update(|r| r.duplicates += 1);
-            }
             return self.suppressed[i];
         }
         let prior = std::mem::take(&mut self.suppressed[i]);
@@ -158,11 +149,7 @@ impl Router {
             && let Some(index) = keys.iter().position(|h| h.hits(k, mods))
         {
             // The next physical key can arrive before the worker drains this queue.
-            self.control(
-                time,
-                index == 0,
-                foreground != 0 && foreground != self.window,
-            );
+            self.control(time, index == 0);
             self.suppressed[i] = true;
             return true;
         }
@@ -361,9 +348,7 @@ impl RawDevices {
                 return;
             }
             self.observed.push(device as usize);
-            crate::diagnostics::update(|r| r.devices += 1);
         }
-        crate::diagnostics::update(|r| r.raw += 1);
         let k = match key.VKey {
             13 if key.Flags as u32 & RI_KEY_E0 != 0 => PAD_ENTER,
             16 => {
@@ -397,9 +382,7 @@ impl Router {
             flags &= flags - 1;
             let k = [1, 2, 4, 5, 6][bit / 2];
             if self.watched[k as usize] || self.physical[k as usize] {
-                self.source = "Raw Input";
                 self.route(k, bit.is_multiple_of(2), time, foreground, inside);
-                self.source = "键鼠钩子";
             }
         }
     }
@@ -417,9 +400,7 @@ impl Router {
         // Low-level hooks have no device ID. With virtual hardware live, the
         // filtered Raw Input stream is authoritative outside the recorder.
         if self.hid && !adding {
-            self.source = "Raw Input";
             self.route(k, down, time, foreground(), true);
-            self.source = "键鼠钩子";
             return;
         }
         // A queued raw message can arrive after a newer hook transition.
@@ -430,7 +411,6 @@ impl Router {
             (1..60_000).contains(&age) || (age == 0 && (down || self.last_hook_up[i] == Some(time)))
         }) || self.physical[i] == down
         {
-            crate::diagnostics::update(|r| r.duplicates += 1);
             return;
         }
         // Only count independent, watched transitions without a hook callback.
@@ -445,9 +425,7 @@ impl Router {
         if adding && fg != self.window {
             return;
         }
-        self.source = "Raw Input";
         self.route(k, down, time, fg, true);
-        self.source = "键鼠钩子";
     }
 }
 impl Drop for RawDevices {
@@ -504,11 +482,9 @@ impl Router {
 pub fn simulate_physical(k: Key, down: bool) {
     ROUTER.with_borrow_mut(|r| r.physical[k as usize] = down);
 }
-pub fn queue_hotkey(time: u32, on: bool, background: bool) {
+pub fn queue_hotkey(time: u32, on: bool) {
     ROUTER.with_borrow_mut(|r| {
-        r.source = "系统热键";
-        r.control(time, on, background);
-        r.source = "键鼠钩子";
+        r.control(time, on);
     });
 }
 
@@ -630,7 +606,6 @@ impl Hooks {
         ROUTER.with_borrow_mut(|r| *r = Router::default());
     }
     fn unregister(&mut self) {
-        crate::diagnostics::update(|r| r.hotkey_errors = [0; 2]);
         for (i, slot) in self.registered.iter_mut().enumerate() {
             if slot.take().is_some() {
                 unsafe {
@@ -639,7 +614,7 @@ impl Hooks {
             }
         }
     }
-    pub fn hotkey(&self, msg: &MSG, window: usize) -> Option<Signal> {
+    pub fn hotkey(&self, msg: &MSG) -> Option<Signal> {
         if !msg.hwnd.is_null() {
             return None;
         }
@@ -648,8 +623,7 @@ impl Hooks {
         if (msg.lParam >> 16) as Key != key {
             return None;
         }
-        let fg = unsafe { GetForegroundWindow() } as usize;
-        Some(Signal::Enable(i == 0, fg != 0 && fg != window))
+        Some(Signal::Enable(i == 0))
     }
     // With Raw Input, reserve keyboard controls through Windows as the
     // low-level hook cannot suppress them by device. Never reserve F12.
@@ -676,9 +650,6 @@ impl Hooks {
                 } != 0
                 {
                     self.registered[i] = Some(h);
-                } else {
-                    let code = unsafe { GetLastError() };
-                    crate::diagnostics::update(|r| r.hotkey_errors[i] = code.max(1));
                 }
             }
         }
@@ -805,13 +776,6 @@ impl Hooks {
             }
         }
         if keys && self.keyboard.is_null() || pointer_needed && self.mouse.is_null() {
-            crate::diagnostics::update(|r| {
-                r.stop = if keys && self.keyboard.is_null() {
-                    "键盘监听安装失败"
-                } else {
-                    "鼠标监听安装失败"
-                }
-            });
             self.unregister();
             self.clear_hooks();
             return false;
@@ -909,15 +873,9 @@ mod tests {
         assert!(r.route(115, true, 2, 2, true));
         assert!(!r.route(65, false, 3, 2, true));
         assert!(!r.route(65, true, 4, 2, true));
-        assert!(matches!(
-            r.pending.pop_front(),
-            Some(Signal::Enable(true, true))
-        ));
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Enable(true))));
         assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
-        assert!(matches!(
-            r.pending.pop_front(),
-            Some(Signal::Enable(false, true))
-        ));
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Enable(false))));
     }
     #[test]
     fn add_accepts_unwatched_digits_once_from_either_keyboard_path() {
@@ -971,12 +929,8 @@ mod tests {
             UnregisterHotKey(null_mut(), 33);
         }
         assert_eq!(h.registered, [None, Some(keys[1])]);
-        let report = crate::diagnostics::snapshot();
-        assert!(report.build > 0);
-        assert!(report.fault().unwrap().contains("占用"));
         h.register_controls(keys);
         assert_eq!(h.registered, keys.map(Some));
-        assert!(crate::diagnostics::snapshot().fault().is_none());
     }
     #[test]
     fn raw_recovery_requires_three_distinct_missed_presses() {
@@ -998,14 +952,14 @@ mod tests {
     #[test]
     fn hotkey_and_raw_input_cannot_restart_after_stop() {
         let mut r = Router::default();
-        r.control(u32::MAX, true, true);
-        r.control(u32::MAX, true, true);
-        r.control(1, false, true);
-        r.control(0, true, true);
-        r.control(1, true, true);
+        r.control(u32::MAX, true);
+        r.control(u32::MAX, true);
+        r.control(1, false);
+        r.control(0, true);
+        r.control(1, true);
         assert!(!r.armed);
         assert_eq!(r.pending.len(), 2);
-        r.control(2, true, true);
+        r.control(2, true);
         assert!(r.armed);
     }
     #[test]
@@ -1072,10 +1026,7 @@ mod tests {
         r.route(65, true, 2, 2, true);
         r.raw_key(65, true, 2, || unreachable!());
         r.raw_key(65, false, 3, || 2);
-        assert!(matches!(
-            r.pending.pop_front(),
-            Some(Signal::Enable(true, true))
-        ));
+        assert!(matches!(r.pending.pop_front(), Some(Signal::Enable(true))));
         assert!(matches!(r.pending.pop_front(), Some(Signal::Trigger(0, 2))));
         assert!(matches!(
             r.pending.pop_front(),
@@ -1193,7 +1144,7 @@ mod recording_tests {
             assert!(r.route(k, true, 0, 1, true));
             assert!(r.route(k, true, 1, 1, true));
             assert!(r.route(k, false, 2, 1, true));
-            assert!(matches!(r.pending.pop_front(),Some(Signal::Enable(v,false)) if v==on));
+            assert!(matches!(r.pending.pop_front(),Some(Signal::Enable(v)) if v==on));
             assert!(matches!(r.pending.pop_front(), Some(Signal::Release(_, 0))));
             assert!(r.pending.is_empty());
         }
@@ -1215,20 +1166,20 @@ mod recording_tests {
             lParam: 114 << 16,
             ..Default::default()
         };
-        assert!(matches!(h.hotkey(&m, 1), Some(Signal::Enable(true, _))));
+        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(true))));
         m.wParam = 0;
-        assert!(h.hotkey(&m, 1).is_none());
+        assert!(h.hotkey(&m).is_none());
         m.wParam = 2;
-        assert!(h.hotkey(&m, 1).is_none());
+        assert!(h.hotkey(&m).is_none());
         m.lParam = 115 << 16;
-        assert!(matches!(h.hotkey(&m, 1), Some(Signal::Enable(false, _))));
+        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(false))));
         h.registered[1] = None;
-        assert!(h.hotkey(&m, 1).is_none());
+        assert!(h.hotkey(&m).is_none());
         m.wParam = 1;
         m.lParam = 114 << 16;
-        assert!(matches!(h.hotkey(&m, 1), Some(Signal::Enable(true, _))));
+        assert!(matches!(h.hotkey(&m), Some(Signal::Enable(true))));
         h.registered = [None; 2];
-        assert!(h.hotkey(&m, 1).is_none());
+        assert!(h.hotkey(&m).is_none());
     }
     #[test]
     fn no_reserved_function_keys() {

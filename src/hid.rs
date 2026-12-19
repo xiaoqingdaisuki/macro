@@ -1,5 +1,6 @@
 //! HIDMaestro owns the devices. Rust owns the complete state of each report.
 mod bridge;
+pub use bridge::uninstall;
 
 use crate::model::{Action, Key, PAD_ENTER, Settings, mouse};
 use std::{cell::RefCell, ptr::null_mut, rc::Rc, thread, time::Duration};

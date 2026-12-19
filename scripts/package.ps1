@@ -21,10 +21,10 @@ try {
         cargo build @options --release
         if ($LASTEXITCODE) { throw "Build failed for $name" }
 
-        $exe = if ($name -eq 'hid') { '老情按键.exe' } else { '老情按键-无驱动.exe' }
+        $exe = if ($name -eq 'hid') { '老情按键.exe' } else { '老情按键·无驱动版.exe' }
         $file = Join-Path $dist $exe
         Copy-Item -LiteralPath (Join-Path $target 'release\老情按键.exe') -Destination $file -Force
-        $archive = Join-Path $dist "macro-$name-x64.zip"
+        $archive = [IO.Path]::ChangeExtension($file, ".zip")
         $stream = [IO.File]::Create($archive)
         try {
             $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)

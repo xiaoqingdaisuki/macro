@@ -2,7 +2,6 @@
 mod app;
 mod chime;
 mod config;
-mod diagnostics;
 mod engine;
 #[cfg(feature = "hid")]
 mod hid;
@@ -36,6 +35,8 @@ use windows_sys::{
 
 thread_local! {static APP:RefCell<Option<App>>=const{RefCell::new(None)};}
 thread_local! {static PRESSED:Cell<Option<Button>>=const{Cell::new(None)};}
+#[cfg(feature = "hid")]
+thread_local! {static CLEAN_ON_EXIT:Cell<bool>=const{Cell::new(false)};}
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 fn dimensions(dpi: i32) -> (i32, i32) {
     let mut r = RECT {
@@ -59,15 +60,25 @@ fn update(hwnd: HWND, f: impl FnOnce(&mut App)) {
         (app.s.chime && (acknowledge || previous != app.enabled)).then_some(app.enabled)
     });
     if let Some(on) = sound {
-        let ok = chime::play(on);
-        APP.with_borrow_mut(|a| {
-            if let Some(app) = a {
-                app.diagnostics.sound = Some(ok)
-            }
-        });
+        chime::play(on);
     }
 
     unsafe {
+        #[cfg(feature = "hid")]
+        if APP.with_borrow_mut(|a| {
+            a.as_mut()
+                .is_some_and(|app| std::mem::take(&mut app.confirm_cleanup))
+        }) && MessageBoxW(
+            hwnd,
+            w!("确认清理驱动文件? 下次打开时会重新安装"),
+            w!("老情按键 · 清理共享驱动并退出"),
+            MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+        ) == IDOK
+        {
+            CLEAN_ON_EXIT.set(true);
+            DestroyWindow(hwnd);
+            return;
+        }
         let Some((animate, link)) = APP.with_borrow_mut(|a| {
             let a = a.as_mut()?;
             if a.animation
@@ -447,9 +458,8 @@ fn main() {
             );
             return;
         }
-        let mut app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
-        app.diagnostics.session_ready =
-            WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+        let app = App::new(hwnd as usize, GetDpiForWindow(hwnd) as i32);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         APP.with_borrow_mut(|a| *a = Some(app));
         ShowWindow(hwnd, SW_SHOWNORMAL);
         let mut msg = MSG::default();
@@ -460,6 +470,24 @@ fn main() {
         // Also join the worker if the message pump exits without WM_DESTROY.
         let remaining = APP.with_borrow_mut(Option::take);
         drop(remaining);
+        // The worker and its devices must be gone. Keep the single-instance
+        // mutex until the removal is complete to prevent a concurrent install.
+        #[cfg(feature = "hid")]
+        if CLEAN_ON_EXIT.take() {
+            let (msg, icon) = match hid::uninstall() {
+                Ok(0) => (w!("驱动清理完成，按键方案已保留。"), MB_ICONINFORMATION),
+                Ok(2) => (
+                    w!("其他程序正在使用共享驱动。请关闭相关程序后重试。"),
+                    MB_ICONWARNING,
+                ),
+                Ok(3) => (
+                    w!("部分文件仍被占用，Windows 将在下次启动时清理。"),
+                    MB_ICONWARNING,
+                ),
+                _ => (w!("清理未完成。请关闭占用驱动的程序后重试。"), MB_ICONERROR),
+            };
+            MessageBoxW(null_mut(), msg, w!("老情按键 · 清理结果"), icon);
+        }
         CloseHandle(mutex);
     }
 }

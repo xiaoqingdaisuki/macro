@@ -11,23 +11,6 @@ pub enum Timing {
     Gap,
     Event(usize),
 }
-#[derive(Default)]
-pub struct Diagnostics {
-    #[cfg(feature = "hid")]
-    pub backend: crate::hid::Status,
-    pub session_ready: bool,
-    pub report: crate::diagnostics::Report,
-    pub background_stage: Option<&'static str>,
-    tracking_background: bool,
-    pub raw_keyboard: Option<bool>,
-    pub controls: u64,
-    pub background: [u64; 2],
-    pub last_control: Option<bool>,
-    pub activations: u64,
-    pub submitted: u64,
-    pub sound: Option<bool>,
-    pub issue: Option<&'static str>,
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Button {
     Select(usize),
@@ -41,7 +24,8 @@ pub enum Button {
     Hold(bool),
     Order(bool),
     Interval(Timing),
-    Diagnostics,
+    #[cfg(feature = "hid")]
+    Clean,
     Check(usize),
     Shift(usize, i32),
     Remove(usize),
@@ -109,8 +93,10 @@ pub struct App {
     pub running: u64,
     pub capture: Option<Capture>,
     pub edit: Option<(Timing, String)>,
-    pub diagnostics: Diagnostics,
-    pub show_diagnostics: bool,
+    #[cfg(feature = "hid")]
+    pub backend: crate::hid::Status,
+    #[cfg(feature = "hid")]
+    pub confirm_cleanup: bool,
     pub acknowledge: bool,
     pub draft: Option<Draft>,
     pub select_number: bool,
@@ -139,8 +125,10 @@ impl App {
             running: 0,
             capture: None,
             edit: None,
-            diagnostics: Diagnostics::default(),
-            show_diagnostics: false,
+            #[cfg(feature = "hid")]
+            backend: Default::default(),
+            #[cfg(feature = "hid")]
+            confirm_cleanup: false,
             acknowledge: false,
             draft: None,
             select_number: false,
@@ -174,7 +162,6 @@ impl App {
         &self.s.profiles[self.s.selected]
     }
     fn sync(&mut self) {
-        self.diagnostics.tracking_background = false;
         self.running = 0;
         self.worker.send(Command::Apply(
             self.s.clone(),
@@ -275,7 +262,6 @@ impl App {
         while let Ok(n) = self.worker.rx.try_recv() {
             match n {
                 Notice::Disarmed | Notice::Failed => {
-                    self.diagnostics.tracking_background = false;
                     self.enabled = false;
                     self.running = 0;
                     self.capture = None;
@@ -285,25 +271,12 @@ impl App {
                     self.replacing = None;
                     self.animation = None;
                     if matches!(n, Notice::Failed) {
-                        self.show_diagnostics = false;
                         self.warning = Some("监听失败，已停止");
-                        self.diagnostics.issue = self.warning
                     }
                 }
-                Notice::Snapshot(report) => self.diagnostics.report = report,
                 #[cfg(feature = "hid")]
-                Notice::Backend(status) => self.diagnostics.backend = status,
-                Notice::RawKeyboard(active) => self.diagnostics.raw_keyboard = Some(active),
-                Notice::Enable(on, background) => {
-                    self.diagnostics.tracking_background = on && background;
-                    if self.diagnostics.tracking_background {
-                        self.diagnostics.background_stage = Some("已启用，等待执行键");
-                    }
-                    if background {
-                        self.diagnostics.background[usize::from(!on)] += 1;
-                    }
-                    self.diagnostics.controls += 1;
-                    self.diagnostics.last_control = Some(on);
+                Notice::Backend(status) => self.backend = status,
+                Notice::Enable(on) => {
                     self.acknowledge = true;
                     if self.enabled == on {
                         continue;
@@ -313,28 +286,13 @@ impl App {
                     self.running = 0;
                 }
                 Notice::Running(mask) => {
-                    if self.diagnostics.tracking_background {
-                        self.diagnostics.background_stage = Some("收到执行键");
-                    }
                     self.running = mask;
-                    self.diagnostics.activations += 1;
-                    self.diagnostics.issue = None;
-                }
-                Notice::Submitted => {
-                    self.diagnostics.submitted += 1;
-                    if self.diagnostics.tracking_background {
-                        self.diagnostics.background_stage = Some("已提交回放");
-                    }
                 }
                 Notice::Idle(msg) => {
                     self.running = 0;
                     self.pending = None;
                     if self.capture.take() == Some(Capture::Record) {
                         self.cancel_segment();
-                    }
-                    if msg.is_some() {
-                        self.diagnostics.issue = msg;
-                        self.show_diagnostics = false;
                     }
                     self.warning = msg;
                 }
@@ -394,7 +352,7 @@ impl App {
     }
     pub fn click(&mut self, b: Button) {
         use Button::*;
-        if self.worker.finished() && !matches!(b, Dismiss | Stop | Project | Diagnostics) {
+        if self.worker.finished() && !matches!(b, Dismiss | Stop | Project) {
             self.warning = Some("监听线程已退出，请重启程序");
             return;
         }
@@ -414,10 +372,8 @@ impl App {
             return;
         }
         match b {
-            Diagnostics => {
-                self.show_diagnostics = true;
-                self.worker.send(Command::Inspect);
-            }
+            #[cfg(feature = "hid")]
+            Clean => self.confirm_cleanup = true,
             Project => self.open_project = true,
             Select(i) => {
                 if i == self.s.selected {
@@ -564,11 +520,11 @@ impl App {
                     self.sync()
                 }
             }
-            Dismiss => self.show_diagnostics = false,
+            Dismiss => {}
         }
     }
     pub fn handles_key(&self, k: usize) -> bool {
-        if self.warning.is_some() || self.show_diagnostics {
+        if self.warning.is_some() {
             return matches!(k, 13 | 27 | 32);
         }
         if self.capture.is_some() {
@@ -580,7 +536,7 @@ impl App {
         matches!(k, 9 | 27) || (matches!(k, 13 | 32) && self.focus.is_some())
     }
     pub fn key(&mut self, k: usize, shift: bool) {
-        if self.warning.is_some() || self.show_diagnostics {
+        if self.warning.is_some() {
             if matches!(k, 13 | 27 | 32) {
                 self.click(Button::Dismiss)
             }
